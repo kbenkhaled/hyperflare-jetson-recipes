@@ -62,10 +62,10 @@ AGX Orin or Jetson Orin Nano Super 8 GB):
 flare run /path/to/ga10b-tp1-CORE --host 127.0.0.1 --port 8000 --mtp-draft-tokens 4
 ```
 
-On 8 GB Jetson Orin Nano Super, memory is extremely tight; `--memory-limit`
-(for example `--memory-limit -64M` or `--memory-limit 1.0`) and disabling the
-Tegra `nvmap` page pool after boot are typically needed to maximize KV cache
-capacity.
+On 8 GB Jetson Orin Nano Super, memory is extremely tight; see
+[docs/jetson-low-memory.md](docs/jetson-low-memory.md) for the full low-memory
+OS setup (`~7.16 GiB` `MemAvailable` idle, `nvmap` page pool disabled, single
+`zram0`, `swiotlb=2048`, and MAXN Super clocks).
 
 ## License
 
