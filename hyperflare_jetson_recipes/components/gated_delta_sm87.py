@@ -617,6 +617,7 @@ def gdn_forward(
     layer_index: int = -1,
     out_flat: torch.Tensor | None = None,
     fused_q8_signs: torch.Tensor | None = None,
+    return_raw_gdn_out: bool = False,
 ) -> torch.Tensor:
     from hyperflare_jetson_recipes.components.ptq1_0_linear import (
         op_fused_gdn_norm_gate_perm_bf16,
@@ -625,6 +626,7 @@ def gdn_forward(
         op_gdn_conv1d_silu_spec_cuda,
         op_gdn_recurrent_nonspec_cuda,
         op_gdn_recurrent_spec_cuda,
+        q8_128_bytes,
         q8_pt_bytes,
     )
 
@@ -669,10 +671,13 @@ def gdn_forward(
                 num_k_heads, num_v_heads, head_k_dim, head_v_dim, float(eps),
             )
 
-    if fused_q8_signs is not None and qkv_mixed.shape[0] <= 8:
+    if return_raw_gdn_out:
+        return gdn_out_buf
+
+    if fused_q8_signs is not None and (qkv_mixed.shape[0] <= 8 or (num_v_heads * head_v_dim) % 512 == 0):
         M = qkv_mixed.shape[0]
         K = num_v_heads * head_v_dim
-        q8_out = torch.empty((q8_pt_bytes(M, K),), dtype=torch.uint8, device=qkv_mixed.device)
+        q8_out = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=qkv_mixed.device)
         op_fused_gdn_norm_gate_perm_fwht_q8(
             gdn_out_buf, z, ssm_norm_w, fused_q8_signs, q8_out, float(eps),
             num_v_heads, num_k_heads, permute_grouped,

@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 import torch
 
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_copy
 
 from hyperflare_jetson_recipes.components.ptq1_0_linear import repack_q4_0_persistent
 from hyperflare_jetson_recipes.gguf_reader import GGUFReader, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0
 from .config import BonsaiConfig
+from .vision import BonsaiVisionWeights, load_vision_weights_q2q4_gptq
 
 
 @dataclass
@@ -47,19 +48,29 @@ class Q4Weight:
 
 
 @dataclass
+class Q8G128Weight:
+    name: str
+    qs: torch.Tensor         # persistent int8 [N, K]
+    scales: torch.Tensor     # persistent float16 [N, K // 128]
+    out_features: int
+    in_features: int
+
+
+@dataclass
 class BonsaiMTPWeights:
     enorm: torch.Tensor              # F32 [hidden]
     hnorm: torch.Tensor              # F32 [hidden]
-    eh_proj: Q4Weight                # [hidden, 2*hidden]
+    eh_proj: Q4Weight                # [hidden, 2*hidden] (Q4_0)
     attn_norm: torch.Tensor          # F32 [hidden]
-    attn_qkv_packed: Q4Weight        # [14336, hidden]
+    attn_kv_packed: Q4Weight         # [2048, hidden] (Q4_0, exact draft_kv)
+    attn_q: Q4Weight                 # [12288, hidden] (Q4_0)
     attn_q_norm: torch.Tensor        # F32 [256]
     attn_k_norm: torch.Tensor        # F32 [256]
-    attn_output: Q4Weight            # [hidden, 6144]
+    attn_output: Q4Weight            # [hidden, 6144] (Q4_0)
     post_attn_norm: torch.Tensor     # F32 [hidden]
-    ffn_gate: Q4Weight               # [17408, hidden]
-    ffn_up: Q4Weight                 # [17408, hidden]
-    ffn_down: Q4Weight               # [hidden, 17408]
+    ffn_gate: Q4Weight               # [17408, hidden] (Q4_0)
+    ffn_up: Q4Weight                 # [17408, hidden] (Q4_0)
+    ffn_down: Q4Weight               # [hidden, 17408] (Q4_0)
     shared_head_norm: torch.Tensor   # F32 [hidden]
 
 
@@ -79,7 +90,7 @@ class BonsaiLayerWeights:
     # Linear attention / GDN (packed QKV+Z and Alpha+Beta)
     attn_qkvz_packed: PTQ1Weight | None = None
     ssm_out: PTQ1Weight | None = None
-    ssm_alpha_beta: torch.Tensor | None = None  # BF16 [96, hidden]
+    ssm_alpha_beta: Q8G128Weight | None = None  # Q8_G128 [96, hidden]
     ssm_a: torch.Tensor | None = None           # F32 [48]
     ssm_dt_bias: torch.Tensor | None = None     # F32 [48]
     ssm_conv1d: torch.Tensor | None = None      # F32 [10240, 4]
@@ -97,10 +108,19 @@ class BonsaiWeights:
     layers: tuple[BonsaiLayerWeights, ...]
     allocated_bytes: int
     mtp: BonsaiMTPWeights | None = None
+    vision: BonsaiVisionWeights | None = None
 
     @classmethod
-    def load(cls, snapshot: str | Path, device: torch.device, *, load_mtp: bool = False) -> BonsaiWeights:
-        config = BonsaiConfig.load(snapshot)
+    def load(
+        cls,
+        snapshot: str | Path,
+        device: torch.device,
+        *,
+        load_mtp: bool = False,
+        load_vision: bool = False,
+        mmproj_path: str | Path | None = None,
+    ) -> BonsaiWeights:
+        config = BonsaiConfig.load(snapshot, vision=load_vision, mmproj_path=mmproj_path)
         total_bytes = 0
 
         def move_persistent(t: torch.Tensor) -> torch.Tensor:
@@ -262,7 +282,19 @@ class BonsaiWeights:
                 else:
                     alpha_w = r.read_tensor(p + "ssm_alpha.weight", dtype=torch.bfloat16)
                     beta_w = r.read_tensor(p + "ssm_beta.weight", dtype=torch.bfloat16)
-                    alpha_beta = move_persistent(torch.cat((alpha_w, beta_w), dim=0))
+                    ab_bf16 = torch.cat((alpha_w, beta_w), dim=0).to(device=device)
+                    ab_n, ab_k = ab_bf16.shape
+                    ab_g = ab_bf16.float().view(ab_n, ab_k // 128, 128)
+                    ab_d = (ab_g.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-8).to(torch.float16)
+                    ab_q = torch.clamp(torch.round(ab_g / ab_d.float()), -127.0, 127.0).to(torch.int8).view(ab_n, ab_k).contiguous()
+                    alpha_beta = Q8G128Weight(
+                        name=p + "ssm_alpha_beta_q8",
+                        qs=move_persistent(ab_q),
+                        scales=move_persistent(ab_d.squeeze(-1).contiguous()),
+                        out_features=ab_n,
+                        in_features=ab_k,
+                    )
+                    del alpha_w, beta_w, ab_bf16, ab_g, ab_d, ab_q
                     layers.append(
                         BonsaiLayerWeights(
                             index=idx,
@@ -292,10 +324,11 @@ class BonsaiWeights:
                     hnorm=load_dense(mp + "nextn.hnorm.weight", torch.float32),
                     eh_proj=load_q4(mp + "nextn.eh_proj.weight"),
                     attn_norm=load_dense(mp + "attn_norm.weight", torch.float32),
-                    attn_qkv_packed=load_q4_concat(
-                        (mp + "attn_q.weight", mp + "attn_k.weight", mp + "attn_v.weight"),
-                        mp + "attn_qkv_packed",
+                    attn_kv_packed=load_q4_concat(
+                        (mp + "attn_k.weight", mp + "attn_v.weight"),
+                        mp + "attn_kv_packed",
                     ),
+                    attn_q=load_q4(mp + "attn_q.weight"),
                     attn_q_norm=load_dense(mp + "attn_q_norm.weight", torch.float32),
                     attn_k_norm=load_dense(mp + "attn_k_norm.weight", torch.float32),
                     attn_output=load_q4(mp + "attn_output.weight"),
@@ -305,6 +338,16 @@ class BonsaiWeights:
                     ffn_down=load_q4(mp + "ffn_down.weight"),
                     shared_head_norm=load_dense(mp + "nextn.shared_head_norm.weight", torch.float32),
                 )
+                torch.cuda.empty_cache()
+                storage = active_core_storage()
+                if storage is not None:
+                    storage.seal_low_window()
+
+        vision_weights = None
+        if load_vision:
+            assert config.vision is not None
+            vision_weights = load_vision_weights_q2q4_gptq(config.vision, device)
+            total_bytes += vision_weights.allocated_bytes
 
         return cls(
             config=config,
@@ -316,4 +359,5 @@ class BonsaiWeights:
             layers=tuple(layers),
             allocated_bytes=total_bytes,
             mtp=mtp_weights,
+            vision=vision_weights,
         )

@@ -15,8 +15,9 @@ from ignition.registry import (
 
 def recipes() -> tuple[Recipe, ...]:
     from .ternary_bonsai.recipe import RECIPE as ternary_bonsai
+    from .ternary_bonsai_9b.recipe import RECIPE as ternary_bonsai_9b
 
-    return (ternary_bonsai,)
+    return (ternary_bonsai, ternary_bonsai_9b)
 
 
 def aliases() -> tuple[str, ...]:

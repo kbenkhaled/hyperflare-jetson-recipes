@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-resident Gated DeltaNet histories and packed FP8 E4M3 paged KV cache for Ternary Bonsai 2.5 27B."""
+"""Device-resident Gated DeltaNet histories and packed K4V8 paged KV cache for Ternary Bonsai 2.5 27B."""
 
 from __future__ import annotations
 
@@ -10,25 +10,33 @@ import torch
 
 from ignition.components.state import StateLayout, StateStorage
 
+from hyperflare_jetson_recipes.components.fa2_sm87 import k4v8_layer_bytes
+from hyperflare_jetson_recipes.components.runtime_helpers import ROTARY_OFFSET
+
 from .config import BonsaiConfig, PAGE_TOKENS
 
 
 def page_specs(config: BonsaiConfig, *, mtp: bool = False):
-    # Pack all full-attention K/V layers into one VMM plane (4.0 MiB/page = exact 2x 2 MiB granule)
-    # and the MTP draft K/V into one VMM plane (0.25 MiB/page) so VMM rounding wastes < 2 MiB
-    # instead of up to 34 * 2 MiB = 68 MiB.
+    # Pack all full-attention K4V8 layers into one VMM plane (16 * 200 KiB = 3.125 MiB/page)
+    # and the MTP draft K4V8 layer into one VMM plane (200 KiB/page = 0.195 MiB/page).
+    # Each layer stores [K4 (D/2 B/tok), K_sf UE4M3 (D/16 B/tok), V FP8 E4M3 (D B/tok)].
     attn_layers = sum(1 for kind in config.layers if kind == "full_attention")
-    plane_bytes = PAGE_TOKENS * config.num_kv_heads * config.head_dim * torch.float8_e4m3fn.itemsize
-    yield "trunk_kv", (attn_layers * 2 * plane_bytes,)
+    layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim)
+    yield "trunk_kv", (attn_layers * layer_bytes,)
     if mtp:
-        yield "draft_kv", (2 * plane_bytes,)
+        yield "draft_kv", (layer_bytes,)
 
 
 def page_bytes(config: BonsaiConfig, *, mtp: bool = False) -> int:
     return sum(shape[0] for _, shape in page_specs(config, mtp=mtp))
 
 
-def continuation_layout(config: BonsaiConfig, *, mtp: bool = False) -> StateLayout:
+def continuation_layout(
+    config: BonsaiConfig,
+    *,
+    mtp: bool = False,
+    rotary_offset: bool = False,
+) -> StateLayout:
     regions = []
     conv_ch = config.gdn_conv_channels
     for index, kind in enumerate(config.layers):
@@ -46,7 +54,12 @@ def continuation_layout(config: BonsaiConfig, *, mtp: bool = False) -> StateLayo
         ("last_hidden", (config.hidden,), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
     ))
-    return StateLayout.from_specs(regions)
+    if rotary_offset:
+        regions.extend((
+            (ROTARY_OFFSET, (1,), torch.int64),
+            ("last_rope_pos", (3,), torch.int64),
+        ))
+    return StateLayout.from_specs(regions, rotary_region=ROTARY_OFFSET if rotary_offset else None)
 
 
 @dataclass(frozen=True)
@@ -63,12 +76,13 @@ class ContinuationPool(StateStorage):
         device: torch.device,
         *,
         mtp: bool = False,
+        rotary_offset: bool = False,
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
         backed_slots: int | None = None,
     ) -> ContinuationPool:
-        layout = continuation_layout(config, mtp=mtp)
+        layout = continuation_layout(config, mtp=mtp, rotary_offset=rotary_offset)
         maximum = pages if storage is None else maximum_pages
         backing = StateStorage.allocate(
             layout, slots, device, storage=storage, maximum_slots=maximum_rows, backed_slots=backed_slots
@@ -89,6 +103,10 @@ class ContinuationPool(StateStorage):
     def last_hidden(self) -> torch.Tensor:
         return self.region("last_hidden")
 
+    @property
+    def last_rope_pos(self) -> torch.Tensor:
+        return self.region("last_rope_pos")
+
     def partial_pages(self):
         return tuple((k, v) for k, v in self.pages.items() if not k.startswith("draft"))
 
@@ -97,18 +115,6 @@ class ContinuationPool(StateStorage):
 
     def recurrent(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.region(f"layer{layer}.convolution"), self.region(f"layer{layer}.recurrent")
-
-    def attention(self, layer: int, config: BonsaiConfig) -> tuple[torch.Tensor, torch.Tensor]:
-        attn_layers = [i for i, kind in enumerate(config.layers) if kind == "full_attention"]
-        attn_idx = attn_layers.index(layer)
-        shape = (-1, len(attn_layers), 2, PAGE_TOKENS, config.num_kv_heads, config.head_dim)
-        packed = self.pages["trunk_kv"].view(torch.float8_e4m3fn).view(shape)
-        return packed[:, attn_idx, 0], packed[:, attn_idx, 1]
-
-    def draft_attention(self, config: BonsaiConfig) -> tuple[torch.Tensor, torch.Tensor]:
-        shape = (-1, 2, PAGE_TOKENS, config.num_kv_heads, config.head_dim)
-        packed = self.pages["draft_kv"].view(torch.float8_e4m3fn).view(shape)
-        return packed[:, 0], packed[:, 1]
 
     def clear_for_preparation(self) -> None:
         self.backing[: int(self.memory_capacity[0].item())].zero_()

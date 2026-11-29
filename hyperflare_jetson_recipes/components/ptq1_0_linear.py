@@ -120,6 +120,12 @@ def q8_pt_bytes(M: int, K: int) -> int:
     return 11 * (K // 128) * cpad * 16
 
 
+def q8_128_bytes(M: int, K: int) -> int:
+    """Byte size of unified Q8_128 buffer (128B data + 8B float2 {d, bias} per 128-elem block)."""
+    cpad = M if (M & 1) else (M + 1)
+    return (K // 128) * cpad * 136
+
+
 @torch.library.custom_op("bonsai::fused_gdn_norm_gate_perm_bf16", mutates_args=("out",))
 def op_fused_gdn_norm_gate_perm_bf16(
     gdn_out: torch.Tensor, z: torch.Tensor, ssm_norm_w: torch.Tensor, out: torch.Tensor,
@@ -243,6 +249,21 @@ def op_small_bf16_gemv_norm(
     hidden: torch.Tensor, rrms: torch.Tensor, norm_w: torch.Tensor, w: torch.Tensor, out: torch.Tensor
 ) -> None:
     _ptq1_ext().small_bf16_gemv_norm(hidden, rrms, norm_w, w, out)
+
+
+@torch.library.custom_op("bonsai::small_q8_g128_gemv", mutates_args=("out",))
+def op_small_q8_g128_gemv(
+    x: torch.Tensor, w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor
+) -> None:
+    _ptq1_ext().small_q8_g128_gemv(x, w_qs, w_scales, out)
+
+
+@torch.library.custom_op("bonsai::small_q8_g128_gemv_norm", mutates_args=("out",))
+def op_small_q8_g128_gemv_norm(
+    hidden: torch.Tensor, rrms: torch.Tensor, norm_w: torch.Tensor,
+    w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor,
+) -> None:
+    _ptq1_ext().small_q8_g128_gemv_norm(hidden, rrms, norm_w, w_qs, w_scales, out)
 
 
 @torch.library.custom_op("bonsai::fused_qk_norm_rope_kv_write_bf16", mutates_args=("q_out", "gate_out", "k_cache", "v_cache"))
@@ -505,7 +526,7 @@ class PTQ1Linear:
         K = self.in_features
         N = self.out_features
 
-        if M <= 8:
+        if M <= 8 or (K % 512 == 0 and K >= 512):
             if out is None:
                 out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
             if pre_rotated_q8 is not None:
@@ -515,7 +536,7 @@ class PTQ1Linear:
                 if self.gdn_v_perm is not None:
                     rep, nk, hd = self.gdn_v_perm
                     src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
-                q8 = torch.empty((q8_pt_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                q8 = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
                     op_fused_fwht_1024_q8_pt_bf16(src.contiguous(), self.signs, q8)
                 else:
@@ -582,11 +603,11 @@ class PTQ1SwiGLU:
         K = self.in_features
         N = self.out_features
 
-        if M <= 8:
+        if M <= 8 or (K % 512 == 0 and K >= 512):
             out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
             q8 = pre_rotated_q8
             if q8 is None:
-                q8 = torch.empty((q8_pt_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                q8 = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
                     op_fused_fwht_1024_q8_pt_bf16(x.contiguous(), self.signs, q8)
                 else:

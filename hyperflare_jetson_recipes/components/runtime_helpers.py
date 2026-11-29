@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import torch
 import triton
 import triton.language as tl
@@ -19,11 +19,98 @@ from ignition.components.sampling import (
     _completion_fields,
     _write_completion,
 )
-from ignition.components.state import PreparedRequestHistory, gather_rows, save_hidden
+from ignition.components.state import PreparedRequestHistory, gather_rows, save_hidden, scatter_rows
 from ignition.components.state_transfer import PreparedStateTransfer
 from ignition.preparation.triton import launch_triton
 
 PAGE_TOKENS = 128
+ROTARY_OFFSET = "rotary_offset"
+
+
+def rotary_offset_region(pool):
+    """Continuation region holding each row's rotary offset, or None for token indices."""
+    declared = getattr(getattr(pool, "layout", None), "rotary_region", None)
+    if declared is None:
+        return None
+    return getattr(pool, "reserved_region", pool.region)(declared)
+
+
+def gather_rotary_offset(region: torch.Tensor, state_rows: torch.Tensor) -> torch.Tensor:
+    """Read each request's rotary offset from its continuation row."""
+    offset = region.new_empty((state_rows.numel(), 1))
+    return gather_rows(region, state_rows, offset).view(-1)
+
+
+def rotary_positions(metadata) -> torch.Tensor:
+    """Per-token rotary positions in one column per declared axis, or token indices."""
+    positions = getattr(metadata, "rotary_positions", None)
+    return metadata.positions if positions is None else positions
+
+
+def row_rotary_offsets(metadata) -> torch.Tensor | None:
+    """Each row's rotary offset in the decode metadata of a three-axis batch, or None."""
+    positions = getattr(metadata, "rotary_positions", None)
+    if positions is None:
+        return None
+    first = metadata.query_start_loc[:-1].long().clamp(max=metadata.positions.numel() - 1)
+    return torch.where(metadata.lengths > 0, positions[first, 0] - metadata.starts, 0)
+
+
+@dataclass(frozen=True)
+class SingleTableBatchInputs:
+    """Batch upload buffers for recipes sharing one page table across trunk and draft KV."""
+
+    request_state_rows: torch.Tensor
+    row_slot_ids: torch.Tensor
+    row_generations: torch.Tensor
+    live_rows: torch.Tensor
+    query_lengths: torch.Tensor
+    token_ids: torch.Tensor
+    page_tables: torch.Tensor
+    sample_enabled: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int) -> SingleTableBatchInputs:
+        def zeros(shape, dtype=torch.int32):
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        return cls(
+            zeros((capacity, 8), torch.int64),
+            zeros(capacity) - 1,
+            zeros(capacity, torch.int64),
+            zeros(1),
+            zeros(capacity),
+            zeros(tokens, torch.int64),
+            zeros((capacity, blocks)) - 1,
+            zeros(capacity),
+        )
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
+class RotaryBatchInputs(SingleTableBatchInputs):
+    """Single-table batch uploads for a three-axis multimodal frontend."""
+
+    prefill_positions: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int) -> RotaryBatchInputs:
+        base = SingleTableBatchInputs.allocate(tokens, blocks, device, capacity=capacity)
+        return cls(
+            **base.buffers(),
+            prefill_positions=torch.zeros((tokens, 3), dtype=torch.int64, device=device),
+        )
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        buffers = {}
+        for name, value in super().buffers().items():
+            if name != "prefill_positions":
+                buffers[name] = value
+            if name == "token_ids":
+                buffers["prefill_positions"] = self.prefill_positions
+        return buffers
 
 
 @dataclass(frozen=True)
@@ -60,6 +147,30 @@ class BatchInputs:
 
 
 @dataclass(frozen=True)
+class RotaryMTPBatchInputs(BatchInputs):
+    """Dual-table (trunk + draft KV) batch uploads for a three-axis multimodal frontend."""
+
+    prefill_positions: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int) -> RotaryMTPBatchInputs:
+        base = BatchInputs.allocate(tokens, blocks, device, capacity=capacity)
+        return cls(
+            **base.buffers(),
+            prefill_positions=torch.zeros((tokens, 3), dtype=torch.int64, device=device),
+        )
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        buffers = {}
+        for name, value in super().buffers().items():
+            if name != "prefill_positions":
+                buffers[name] = value
+            if name == "token_ids":
+                buffers["prefill_positions"] = self.prefill_positions
+        return buffers
+
+
+@dataclass(frozen=True)
 class Metadata:
     token_ids: torch.Tensor
     sample_indices: torch.Tensor
@@ -73,6 +184,56 @@ class Metadata:
     token_page_table: torch.Tensor
     live_counts: torch.Tensor
     max_query_tokens: int
+    rotary_positions: torch.Tensor | None = None
+
+    @classmethod
+    def pack(
+        cls,
+        starts: torch.Tensor,
+        lengths: torch.Tensor,
+        state_rows: torch.Tensor,
+        pages: torch.Tensor,
+        tokens: torch.Tensor,
+        live_rows: torch.Tensor,
+        *,
+        token_capacity: int,
+        sample_count: int | None = None,
+        max_query_tokens: int | None = None,
+        rotary_offset: torch.Tensor | None = None,
+    ) -> Metadata:
+        rows, width = tokens.shape
+        sample_count = rows if sample_count is None else sample_count
+        query_capacity = ((token_capacity + rows - 1) // rows) if max_query_tokens is None else max_query_tokens
+        offsets = torch.arange(token_capacity, device=tokens.device)
+        ends = lengths.cumsum(0, dtype=torch.int32)
+        begins = ends - lengths
+        request = (offsets[:, None] >= ends[None, :]).sum(1).clamp(max=rows - 1)
+        column = offsets - begins[request]
+        live = offsets < ends[-1]
+        indices = (request * width + column).clamp(0, tokens.numel() - 1)
+        columns = torch.arange(sample_count // rows, device=tokens.device)
+        packed_pages = pages.to(dtype=torch.int32, copy=True)
+        packed = cls(
+            token_ids=torch.where(live, tokens.reshape(-1)[indices], 0).to(torch.int64),
+            sample_indices=(begins[:, None] + columns).clamp(0, token_capacity - 1).reshape(-1).to(torch.int64),
+            query_start_loc=torch.cat((torch.zeros(1, dtype=torch.int32, device=tokens.device), ends)),
+            state_rows=torch.where(lengths > 0, state_rows, 0).to(torch.int64),
+            starts=starts.to(dtype=torch.int64, copy=True),
+            lengths=lengths.to(dtype=torch.int32, copy=True),
+            requests=request,
+            positions=torch.where(live, starts[request] + column, -1).to(torch.int64),
+            page_table=packed_pages,
+            token_page_table=packed_pages.expand(token_capacity, -1) if rows == 1 else packed_pages[request],
+            live_counts=torch.cat((ends[-1:], live_rows.clamp(0, rows).reshape(1).to(torch.int32))),
+            max_query_tokens=query_capacity,
+        )
+        if rotary_offset is None:
+            return packed
+        positions = packed.positions
+        return replace(
+            packed,
+            rotary_positions=torch.where(positions >= 0, positions + rotary_offset[request], -1)[:, None],
+        )
 
 
 @triton.jit
@@ -124,7 +285,18 @@ def _consume_token_state(
 
 
 class PreparedBatch:
-    def __init__(self, inputs: BatchInputs, requests, *, rows: int, tokens: int, mode: str, pool, page_tokens: int = PAGE_TOKENS):
+    def __init__(
+        self,
+        inputs: BatchInputs | SingleTableBatchInputs,
+        requests,
+        *,
+        rows: int,
+        tokens: int,
+        mode: str,
+        pool,
+        page_tokens: int = PAGE_TOKENS,
+        validate_prefill=None,
+    ):
         self.inputs = inputs
         self.requests = requests
         self.rows = rows
@@ -132,6 +304,10 @@ class PreparedBatch:
         self.mode = mode
         self.pool = pool
         self.page_tokens = page_tokens
+        self.validate_prefill = validate_prefill
+        self.rotary_offset = rotary_offset_region(pool)
+        if self.rotary_offset is not None and self.mode == "prefill" and not hasattr(inputs, "prefill_positions"):
+            raise ValueError("three-axis prefill requires RotaryBatchInputs or RotaryMTPBatchInputs")
 
     def begin(self) -> Metadata:
         b, r = self.inputs, self.requests
@@ -163,6 +339,8 @@ class PreparedBatch:
             offsets = torch.arange(self.tokens, device=device)
             invalid = ((raw_tokens < 0) | (raw_tokens >= r.vocab_size)) & (offsets < lengths[0])
             valid &= (pending < 0) & ~invalid.any()
+            if self.validate_prefill is not None:
+                valid &= self.validate_prefill(raw_tokens, lengths)
         else:
             valid &= (pending >= 0) & (pending < r.vocab_size)
         present = resident & (r.status[safe] == RUNNING)
@@ -194,7 +372,7 @@ class PreparedBatch:
         live = offsets < ends[-1]
         active_pages = torch.where(active[:, None], b.page_tables[safe], -1)
         toks = b.token_ids[: self.tokens] if self.mode == "prefill" else packed_pending[request]
-        return Metadata(
+        metadata = Metadata(
             token_ids=torch.where(live, toks, 0),
             sample_indices=(ends - 1).clamp(min=0).to(torch.int64),
             query_start_loc=torch.cat((torch.zeros(1, dtype=torch.int32, device=device), ends)),
@@ -208,8 +386,30 @@ class PreparedBatch:
             live_counts=torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             max_query_tokens=(self.tokens + self.rows - 1) // self.rows,
         )
+        if self.rotary_offset is None:
+            return metadata
+        if self.mode == "prefill":
+            rope = torch.where(live[:, None], b.prefill_positions[: self.tokens], -1)
+        else:
+            offset = gather_rotary_offset(self.rotary_offset, metadata.state_rows)
+            logical = metadata.positions
+            rope = torch.where(logical >= 0, logical + offset[metadata.requests], -1)[:, None]
+        return replace(metadata, rotary_positions=rope)
+
+    def commit_rotary(self, metadata: Metadata) -> None:
+        if self.rotary_offset is None or metadata.rotary_positions is None:
+            return
+        offsets = torch.arange(metadata.token_ids.numel(), device=metadata.starts.device)
+        live = offsets < metadata.live_counts[0]
+        maximum = torch.where(live[:, None], metadata.rotary_positions, -1).max()
+        previous = gather_rotary_offset(self.rotary_offset, metadata.state_rows)
+        endpoint = metadata.starts + metadata.lengths
+        delta = torch.maximum(metadata.starts + previous, maximum + 1) - endpoint
+        scatter_rows(delta[:, None], metadata.state_rows, self.rotary_offset, metadata.lengths > 0)
 
     def finish(self, metadata: Metadata) -> None:
+        if self.mode == "prefill" and self.rotary_offset is not None:
+            self.commit_rotary(metadata)
         b, r = self.inputs, self.requests
         torch.library.wrap_triton(_consume_token_state)[(r.capacity,)](
             metadata.token_ids, metadata.query_start_loc,
@@ -360,12 +560,14 @@ class PreparedMaintenance:
         self.requests = requests
         self.slots = requests.capacity
         device = pool.backing.device
+        trailing_pages = pool.draft_pages() if mtp else ()
+        trailing_tables = getattr(inputs, "draft_page_tables", None) if trailing_pages else None
         self.transfer = PreparedStateTransfer(
             pool, commands, inputs.page_tables,
             pages=pool.partial_pages(), page_tokens=PAGE_TOKENS,
             state_rows=inputs.request_state_rows, requests=requests,
-            trailing_pages=pool.draft_pages() if mtp else (),
-            trailing_tables=inputs.draft_page_tables if mtp else None,
+            trailing_pages=trailing_pages,
+            trailing_tables=trailing_tables,
         )
         self.transfer.prepare()
         if self.snapshot:

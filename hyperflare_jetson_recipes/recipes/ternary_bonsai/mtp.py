@@ -9,13 +9,14 @@ import math
 import torch
 
 from ignition.components.sampling import ERROR, RUNNING
-from ignition.components.state import gather_rows, save_hidden
+from ignition.components.state import gather_rows, save_hidden, scatter_rows
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 
 from hyperflare_jetson_recipes.components.draft_sampling import PreparedDraftDistribution
-from hyperflare_jetson_recipes.components.flashinfer_attention import (
-    FlashInferFA2Workspace,
-    FlashInferPagedAttention,
+from hyperflare_jetson_recipes.components.fa2_sm87 import (
+    FA2SM87PagedAttention,
+    FA2SM87Workspace,
+    op_fused_qk_norm_rope_kv_write_packed_k4v8,
 )
 from hyperflare_jetson_recipes.components.gated_delta_sm87 import (
     GDNSpecRecords,
@@ -29,14 +30,16 @@ from hyperflare_jetson_recipes.components.ptq1_0_linear import (
     fused_add_rmsnorm,
     op_fused_attn_sigmoid_gate_bf16,
     op_fused_mtp_eh_norm_concat_bf16,
-    op_fused_qk_norm_rope_kv_write_bf16,
-    op_fused_qk_norm_rope_kv_write_packed_fp8,
+    op_quantize_q8_1_pt_bf16,
     ptq1_0_embedding,
+    q8_pt_bytes,
 )
 from hyperflare_jetson_recipes.components.runtime_helpers import (
     BatchInputs,
     Metadata,
     PreparedGeneration,
+    gather_rotary_offset,
+    rotary_offset_region,
 )
 from hyperflare_jetson_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
@@ -46,7 +49,7 @@ from hyperflare_jetson_recipes.components.speculation import (
     SpeculativeRngState,
 )
 
-from .config import BonsaiConfig, PAGE_TOKENS
+from .config import BonsaiConfig, PAGE_TOKENS, rotary_axes
 from .decoder import DecoderScratch, PreparedBonsaiDecoder
 from .pool import ContinuationPool
 from .weights import BonsaiMTPWeights, BonsaiWeights
@@ -64,7 +67,7 @@ class PreparedBonsaiMTP:
         rows: int,
         max_pages: int,
         ptq1_ws: PTQ1Workspace,
-        fi_ws: FlashInferFA2Workspace,
+        fi_ws: FA2SM87Workspace,
         device: torch.device,
         cache_only: bool = False,
         scratch: DecoderScratch | None = None,
@@ -84,19 +87,25 @@ class PreparedBonsaiMTP:
         cfg = self.config
         inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rope_dim, 2, dtype=torch.float32) / cfg.rope_dim))
         self.inv_freq = persistent_copy(inv_freq.to(device))
+        self.rotary_axes = persistent_copy(rotary_axes(cfg.rotary_sections, cfg.rope_dim // 2).to(device))
 
         self.eh_proj = Q4Linear(
             self.mtp.eh_proj.qs, self.mtp.eh_proj.scales,
             self.mtp.eh_proj.out_features, self.mtp.eh_proj.in_features,
             workspace=ptq1_ws,
         )
-        self.attn_qkv = Q4Linear(
-            self.mtp.attn_qkv_packed.qs, self.mtp.attn_qkv_packed.scales,
-            self.mtp.attn_qkv_packed.out_features, self.mtp.attn_qkv_packed.in_features,
+        self.attn_kv = Q4Linear(
+            self.mtp.attn_kv_packed.qs, self.mtp.attn_kv_packed.scales,
+            self.mtp.attn_kv_packed.out_features, self.mtp.attn_kv_packed.in_features,
             workspace=ptq1_ws,
         )
 
         if not cache_only:
+            self.attn_q = Q4Linear(
+                self.mtp.attn_q.qs, self.mtp.attn_q.scales,
+                self.mtp.attn_q.out_features, self.mtp.attn_q.in_features,
+                workspace=ptq1_ws,
+            )
             self.attn_output = Q4Linear(
                 self.mtp.attn_output.qs, self.mtp.attn_output.scales,
                 self.mtp.attn_output.out_features, self.mtp.attn_output.in_features,
@@ -119,8 +128,7 @@ class PreparedBonsaiMTP:
                 weights.output_head.out_features, weights.output_head.in_features,
                 signs=signs_h, workspace=ptq1_ws,
             )
-            sample_k, sample_v = pool.draft_attention(cfg)
-            self.flashinfer_attn = FlashInferPagedAttention(
+            self.flashinfer_attn = FA2SM87PagedAttention(
                 num_qo_heads=cfg.num_heads,
                 num_kv_heads=cfg.num_kv_heads,
                 head_dim_qk=cfg.head_dim,
@@ -129,10 +137,7 @@ class PreparedBonsaiMTP:
                 max_tokens=tokens,
                 batch_size=rows,
                 max_pages=max_pages,
-                q_dtype=torch.bfloat16,
-                kv_dtype=torch.float8_e4m3fn,
-                k_cache_sample=sample_k,
-                v_cache_sample=sample_v,
+                kv_mode="k4v8_int4",
                 workspace=fi_ws,
                 window_left=-1,
                 sm_scale=1.0 / math.sqrt(cfg.head_dim),
@@ -149,6 +154,9 @@ class PreparedBonsaiMTP:
         query_start_loc: torch.Tensor,
         *,
         live_count: torch.Tensor | None = None,
+        rotary_positions: torch.Tensor | None = None,
+        vision_state=None,
+        vision_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         cfg = self.config
         w = self.weights
@@ -164,15 +172,35 @@ class PreparedBonsaiMTP:
             hidden_size=cfg.hidden,
             signs=emb_signs,
         )
+        if vision_state is not None and vision_indices is not None:
+            v_slot = vision_state.feature_slot.long().clamp(0, vision_state.arena.shape[0] - 1)
+            v_idx = vision_indices.long().clamp(0, vision_state.arena.shape[1] - 1)
+            tok_embd = torch.where(
+                (token_ids == vision_state.image_token)[:, None],
+                vision_state.arena[v_slot, v_idx],
+                tok_embd,
+            )
         eh_buf = torch.empty((t, 2 * cfg.hidden), dtype=torch.bfloat16, device=dev)
         op_fused_mtp_eh_norm_concat_bf16(tok_embd, hidden_in.contiguous(), m.enorm, m.hnorm, eh_buf, cfg.rms_norm_eps)
         h = self.eh_proj(eh_buf, live_count=live_count)
         norm_buf = torch.empty((t, cfg.hidden), dtype=torch.bfloat16, device=dev)
         normed = fused_add_rmsnorm(h, None, m.attn_norm, norm_buf, cfg.rms_norm_eps)
-        qkv_all = self.attn_qkv(normed, live_count=live_count)
+        normed_q8 = None
+        if not self.cache_only and t <= 8:
+            normed_q8 = torch.empty((q8_pt_bytes(t, cfg.hidden),), dtype=torch.uint8, device=dev)
+            op_quantize_q8_1_pt_bf16(normed.contiguous(), normed_q8)
+        kv_all = self.attn_kv(normed, pre_q8=normed_q8, live_count=live_count)
 
-        pos = positions.clamp_min(0).float()
-        freqs = pos[:, None] * self.inv_freq[None, :]
+        if rotary_positions is None:
+            pos = positions.clamp_min(0).float()
+            freqs = pos[:, None] * self.inv_freq[None, :]
+        else:
+            rcols = (
+                rotary_positions.clamp_min(0).expand(-1, 3)
+                if rotary_positions.shape[1] == 1
+                else rotary_positions.clamp_min(0)
+            )
+            freqs = rcols[:, self.rotary_axes].float() * self.inv_freq[None, :]
         cos = freqs.cos().contiguous()
         sin = freqs.sin().contiguous()
 
@@ -185,10 +213,35 @@ class PreparedBonsaiMTP:
             -1,
         )
         draft_kv_u8 = self.pool.pages["draft_kv"]
+        dummy_q = torch.empty((1,), dtype=torch.bfloat16, device=dev)
+        dummy_g = torch.empty((1,), dtype=torch.bfloat16, device=dev)
+        op_fused_qk_norm_rope_kv_write_packed_k4v8(
+            kv_all,
+            m.attn_q_norm,
+            m.attn_k_norm,
+            cos,
+            sin,
+            slots,
+            dummy_q,
+            dummy_g,
+            draft_kv_u8,
+            0,
+            1,
+            PAGE_TOKENS,
+            0,
+            cfg.num_kv_heads,
+            cfg.rms_norm_eps,
+            False,
+        )
+        if self.cache_only:
+            return None
+
+        q_all = self.attn_q(normed, pre_q8=normed_q8)
         attn_q_buf = torch.empty((t, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         attn_gate_buf = torch.empty((t, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=dev)
-        op_fused_qk_norm_rope_kv_write_packed_fp8(
-            qkv_all,
+        dummy_kv = torch.empty((1,), dtype=torch.uint8, device=dev)
+        op_fused_qk_norm_rope_kv_write_packed_k4v8(
+            q_all,
             m.attn_q_norm,
             m.attn_k_norm,
             cos,
@@ -196,16 +249,15 @@ class PreparedBonsaiMTP:
             slots,
             attn_q_buf,
             attn_gate_buf,
-            draft_kv_u8,
+            dummy_kv,
             0,
             1,
             PAGE_TOKENS,
             cfg.num_heads,
-            cfg.num_kv_heads,
+            0,
             cfg.rms_norm_eps,
+            False,
         )
-        if self.cache_only:
-            return None
 
         attn_out_buf = torch.empty((t, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=dev)
         attended = self.flashinfer_attn.run_packed(
@@ -235,12 +287,16 @@ class PreparedSpeculativePrefill:
         inputs: BatchInputs,
         requests,
         pool: ContinuationPool,
+        *,
+        vision_state=None,
     ):
         self.generation = generation
         self.absorb = absorb
         self.inputs = inputs
         self.requests = requests
         self.pool = pool
+        self.vision_state = vision_state
+        self.rotary_offset = rotary_offset_region(pool)
         self.tokens = generation.batch.tokens
         self.hidden_size = generation.decoder.config.hidden
 
@@ -251,10 +307,17 @@ class PreparedSpeculativePrefill:
         before = r.consumed_tokens[slot]
         previous = torch.empty((1, self.hidden_size), dtype=torch.bfloat16, device=device)
         gather_rows(self.pool.last_hidden, b.request_state_rows[slot, 0], previous)
+        previous_rope = None
+        if self.rotary_offset is not None:
+            previous_rope = torch.empty((1, 3), dtype=torch.int64, device=device)
+            gather_rows(self.pool.last_rope_pos, b.request_state_rows[slot, 0], previous_rope)
 
         metadata = self.generation.batch.begin()
         sample_hidden, logits, all_hidden = self.generation.decoder(metadata, return_all_hidden=True)
         save_hidden(sample_hidden, self.pool.last_hidden, metadata.state_rows, metadata.lengths > 0)
+        if self.rotary_offset is not None and metadata.rotary_positions is not None:
+            sample_rope = metadata.rotary_positions[metadata.sample_indices]
+            scatter_rows(sample_rope, metadata.state_rows, self.pool.last_rope_pos, metadata.lengths > 0)
         self.generation.batch.finish(metadata)
         self.generation.sampling.run(logits)
 
@@ -270,11 +333,32 @@ class PreparedSpeculativePrefill:
         draft_hidden = all_hidden[(tok_idx - 1).clamp_min(0)]
         draft_hidden = torch.where(((rows == 0) & (before[0] > 0))[:, None], previous, draft_hidden)
         draft_pos = torch.where(live, draft_start + rows, -1)
+        draft_rope = None
+        if self.rotary_offset is not None and metadata.rotary_positions is not None:
+            raw_rope = metadata.rotary_positions[(tok_idx - 1).clamp_min(0)]
+            draft_rope = torch.where(((rows == 0) & (before[0] > 0))[:, None], previous_rope, raw_rope)
+            draft_rope = torch.where(live[:, None], draft_rope, -1)
+        draft_vis_indices = (
+            None
+            if self.vision_state is None
+            else self.vision_state.prefill.vision_token_indices[: self.tokens][tok_idx]
+        )
         draft_pt = torch.where((metadata.lengths > 0)[:, None], b.draft_page_tables[slot], -1)
         draft_tpt = draft_pt.expand(self.tokens, -1)
         draft_cu = torch.stack((torch.zeros((), dtype=torch.int32, device=device), absorb_len.to(torch.int32)))
         draft_seqlens = (draft_start + absorb_len).to(torch.int32).unsqueeze(0)
-        self.absorb(draft_tokens, draft_hidden, draft_pos, draft_pt, draft_tpt, draft_seqlens, draft_cu)
+        self.absorb(
+            draft_tokens,
+            draft_hidden,
+            draft_pos,
+            draft_pt,
+            draft_tpt,
+            draft_seqlens,
+            draft_cu,
+            rotary_positions=draft_rope,
+            vision_state=self.vision_state,
+            vision_indices=draft_vis_indices,
+        )
 
 
 class PreparedSpeculativeRound:
@@ -294,7 +378,7 @@ class PreparedSpeculativeRound:
         width: int,
         max_pages: int,
         ptq1_ws: PTQ1Workspace,
-        fi_ws: FlashInferFA2Workspace,
+        fi_ws: FA2SM87Workspace,
         gdn_layers: tuple[int, ...],
         rng: SpeculativeRngState,
         draft_generation: torch.Tensor,
@@ -316,6 +400,7 @@ class PreparedSpeculativeRound:
         self.draft_generation = draft_generation
         self.draft_offset = draft_offset
         self.device = device
+        self.rotary_offset = rotary_offset_region(pool)
 
         cfg = self.config
         self.target_decoder = PreparedBonsaiDecoder(
@@ -396,10 +481,12 @@ class PreparedSpeculativeRound:
         self.verify.functional(session=session)
         self.commit.functional(session=session)
 
-    def _sampling_scratch(self, device: torch.device):
+    def _sampling_scratch(self, device: torch.device, roles: tuple[str, ...] | None = None):
+        selected = self.sampling_layouts.keys() if roles is None else roles
         return {
-            role: {name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in layout.items()}
-            for role, layout in self.sampling_layouts.items()
+            role: {name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in self.sampling_layouts[role].items()}
+            for role in selected
+            if role in self.sampling_layouts
         }
 
     def __call__(self):
@@ -407,7 +494,6 @@ class PreparedSpeculativeRound:
         inp, req = self.inputs, self.requests
         cfg = self.config
         device = self.device
-        scratch = self._sampling_scratch(device)
 
         row_ids = torch.arange(b, device=device)
         slot_ids = torch.arange(req.capacity, device=device)
@@ -445,6 +531,12 @@ class PreparedSpeculativeRound:
 
         previous = torch.empty((b, cfg.hidden), dtype=torch.bfloat16, device=device)
         gather_rows(self.pool.last_hidden, state_rows, previous)
+        previous_rope = None
+        delta = None
+        if self.rotary_offset is not None:
+            previous_rope = torch.empty((b, 3), dtype=torch.int64, device=device)
+            gather_rows(self.pool.last_rope_pos, state_rows, previous_rope)
+            delta = gather_rotary_offset(self.rotary_offset, state_rows)
 
         base_offset = torch.where(self.draft_generation[safe] == req.generation[safe], self.draft_offset[safe], 0)
         seed = req.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
@@ -456,6 +548,8 @@ class PreparedSpeculativeRound:
         draft_pt = torch.where(active[:, None], inp.draft_page_tables[safe], -1)
         draft_hidden = previous
 
+        if self.proposals:
+            proposal_scratch = self._sampling_scratch(device, ("proposal",))["proposal"]
         for i, proposal in enumerate(self.proposals):
             token = pending if i == 0 else drafts[:, i - 1]
             proposing = active & (i < limits - 1)
@@ -466,6 +560,14 @@ class PreparedSpeculativeRound:
             d_ends = d_lengths.cumsum(0, dtype=torch.int32)
             d_cu = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), d_ends))
             d_pos = torch.where(write_draft, (before - 1 + i).clamp_min(0), -1)
+            d_rope = None
+            if self.rotary_offset is not None:
+                raw_d_rope = (
+                    previous_rope
+                    if i == 0
+                    else (before - 1 + i + delta).clamp_min(0)[:, None].expand(-1, 3)
+                )
+                d_rope = torch.where(write_draft[:, None], raw_d_rope, -1)
             d_seqlens = torch.where(write_draft, (before + i).clamp_min(1).to(torch.int32), 0)
             hidden_out, draft_logits = self.draft(
                 torch.where(write_draft, token, 0),
@@ -475,15 +577,16 @@ class PreparedSpeculativeRound:
                 draft_pt,
                 d_seqlens,
                 d_cu,
+                rotary_positions=d_rope,
             )
             draft_hidden = hidden_out
             proposal.run(
-                scratch["proposal"], draft_logits.view(b, 1, -1),
+                proposal_scratch, draft_logits.view(b, 1, -1),
                 candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
             )
-            probabilities[:, i].copy_(scratch["proposal"]["probabilities"][:, 0])
+            probabilities[:, i].copy_(proposal_scratch["probabilities"][:, 0])
             drafts[:, i].copy_(sampled)
-            valid_draft[:, i].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+            valid_draft[:, i].copy_(proposal_scratch["valid"][:, 0] & proposing)
 
         if w > 1:
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
@@ -503,6 +606,11 @@ class PreparedSpeculativeRound:
         t_col = offsets - t_starts[t_req]
         t_live = offsets < t_ends[-1]
         t_pos = torch.where(t_live, before[t_req] + t_col, -1)
+        t_rope = (
+            None
+            if self.rotary_offset is None
+            else torch.where(t_live[:, None], (t_pos + delta[t_req]).clamp_min(0)[:, None].expand(-1, 3), -1)
+        )
         t_src = (t_req * w + t_col).clamp(0, b * w - 1)
         t_toks = torch.where(t_live, candidates.reshape(-1)[t_src], 0)
         t_pages = torch.where(active[:, None], pages, -1)
@@ -522,6 +630,7 @@ class PreparedSpeculativeRound:
             token_page_table=t_pages[t_req],
             live_counts=torch.cat((t_ends[-1:], inp.live_rows.clamp(0, b))),
             max_query_tokens=w,
+            rotary_positions=t_rope,
         )
 
         spec_records = (
@@ -535,6 +644,7 @@ class PreparedSpeculativeRound:
         sample_hidden, logits, _ = self.target_decoder(
             target_meta, spec_records=spec_records, return_all_hidden=True,
         )
+        scratch = self._sampling_scratch(device, ("target", "verify"))
         logits_bw = logits.view(b, w, cfg.vocabulary)
         self.target_dist.run(scratch["target"], logits_bw, candidates=drafts)
         acceptance = self.verify.run(
@@ -553,6 +663,13 @@ class PreparedSpeculativeRound:
         selected_hidden = hidden_bw[row_ids, (committed.emitted_count - 1).clamp_min(0).long()]
         save_hidden(selected_hidden, self.pool.last_hidden, state_rows, committed.emitted_count > 0)
 
+        context_rope = None
+        if self.rotary_offset is not None and t_rope is not None:
+            t_rope_bw = t_rope[sample_indices].view(b, w, 3)
+            selected_rope = t_rope_bw[row_ids, (committed.emitted_count - 1).clamp_min(0).long()]
+            scatter_rows(selected_rope, state_rows, self.pool.last_rope_pos, committed.emitted_count > 0)
+            context_rope = torch.cat((previous_rope[:, None, :], t_rope_bw[:, :-1, :]), dim=1).reshape(b * w, 3)
+
         # Absorb committed pairs into draft KV cache (cache_only).
         # For w > 1, k=0 (previous, pending) was already written by self.draft at i=0; only absorb k=1..emitted-1.
         context = torch.cat((previous[:, None, :], hidden_bw[:, :-1, :]), dim=1).reshape(b * w, cfg.hidden)
@@ -569,9 +686,13 @@ class PreparedSpeculativeRound:
             a_toks = torch.where(a_live, candidates.reshape(-1)[a_src], 0)
             a_hidden = context[a_src]
             a_pos = torch.where(a_live, (before[a_req] + a_col).clamp_min(0), -1)
+            a_rope = None if context_rope is None else torch.where(a_live[:, None], context_rope[a_src], -1)
             a_cu = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), a_ends))
             a_seqlens = torch.where(a_lengths > 0, (before + a_lengths).clamp_min(1).to(torch.int32), 0)
-            self.absorb(a_toks, a_hidden, a_pos, draft_pt, draft_pt[a_req], a_seqlens, a_cu, live_count=a_ends[-1:])
+            self.absorb(
+                a_toks, a_hidden, a_pos, draft_pt, draft_pt[a_req], a_seqlens, a_cu,
+                live_count=a_ends[-1:], rotary_positions=a_rope,
+            )
         else:
             a_lengths = committed.emitted_count.to(torch.int32)
             a_ends = a_lengths.cumsum(0, dtype=torch.int32)
@@ -583,6 +704,10 @@ class PreparedSpeculativeRound:
             a_toks = torch.where(a_live, candidates.reshape(-1)[a_src], 0)
             a_hidden = context[a_src]
             a_pos = torch.where(a_live, (before[a_req] - 1 + a_col).clamp_min(0), -1)
+            a_rope = None if context_rope is None else torch.where(a_live[:, None], context_rope[a_src], -1)
             a_cu = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), a_ends))
             a_seqlens = torch.where(a_lengths > 0, (before - 1 + a_lengths).clamp_min(1).to(torch.int32), 0)
-            self.absorb(a_toks, a_hidden, a_pos, draft_pt, draft_pt[a_req], a_seqlens, a_cu, live_count=a_ends[-1:])
+            self.absorb(
+                a_toks, a_hidden, a_pos, draft_pt, draft_pt[a_req], a_seqlens, a_cu,
+                live_count=a_ends[-1:], rotary_positions=a_rope,
+            )

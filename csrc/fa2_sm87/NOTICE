@@ -1,0 +1,37 @@
+Vendored SM87 FlashAttention-2 (FA2) Kernels
+============================================
+
+This directory contains a minimal, SM87-focused adaptation of FlashInfer's
+FlashAttention-2 prefill/paged attention kernels, extended to support
+asymmetric K4V8 KV caches (4-bit group-16 K + FP8 E4M3 V) on CUDA 12.6 / SM87
+without requiring CUDA 12.8 headers, CCCL submodules, TVM-FFI, or runtime
+FlashInfer JIT compilation.
+
+Upstream provenance:
+  FlashInfer v0.7.3 (https://flashinfer.ai/)
+  Copyright (c) 2023-2026 FlashInfer community
+  Copyright (c) 2025-2026 NVIDIA
+  Licensed under the Apache License, Version 2.0.
+
+Files adapted from FlashInfer include/flashinfer/:
+  - cp_async.cuh
+  - mma.cuh
+  - permuted_smem.cuh
+  - frag_layout_swizzle.cuh
+  - math.cuh
+  - vec_dtypes.cuh
+  - page.cuh
+  - attention/state.cuh & attention/cascade.cuh
+  - attention/prefill.cuh
+
+Modifications for SM87 & K4V8:
+  - Replaced CCCL <cuda/cmath> fast_mod_div with self-contained Barrett
+    uint_fastdiv for CUDA 12.6 compatibility.
+  - Replaced CUDA 12.8 <cuda_fp4.h> dependency with 1-byte packed container
+    types (k4_int4_t, k4_e2m1_t) and pure-ALU SM87 prmt.b32 decoders.
+  - Split K and V data types (DTypeK, DTypeV) across paged_kv_t, KernelTraits,
+    SharedStorageQKVO, page_produce_kv, repack_kv_tile_to_16b, compute_qk, and
+    compute_sfm_v, with independent K/V feature offsets and K-only scale-factor
+    staging.
+  - Removed non-SM87 paths (Turing, Hopper/SM90, SM89 FP8-MMA, Blackwell,
+    fused RoPE, SinglePrefill, multi-item scoring, head_dim >= 512 VO-split).

@@ -3,7 +3,12 @@
 
 """Command-line entrypoint for Hyperflare Jetson recipes."""
 
+import os
 from pathlib import Path
+
+# Keep cuBLAS/cuBLASLt from reserving 20-40 MiB of workspace slabs on Jetson's 8 GB unified memory.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":0:0")
+os.environ.setdefault("CUBLASLT_WORKSPACE_SIZE", "0")
 
 from ignition.cli import main as ignition_main
 

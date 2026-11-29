@@ -8,11 +8,20 @@ from __future__ import annotations
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
-from ignition.parameters import SpeculationParameters
+from ignition.parameters import SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from .bootstrap import PreparationConfig, TernaryBonsaiParameters, prepare as prepare_model
 from .config import PAGE_TOKENS
+from .vision import FEATURES, MAX_IMAGES, PATCHES
+
+# Image feature slot: 512 BF16 vectors (2,048 patches / 4 merge) at width 5,120 = 5 MiB.
+VISION_SLOT_BYTES = FEATURES * 5_120 * 2
+# Float32 patch upload (2048 * 1536 * 4) + interpolation/position metadata (~12.13 MiB).
+VISION_INPUT_BYTES = PATCHES * (1536 * 4 + 4 * 8 + 4 * 4 + 2 * 8) + 64
+# Minimal GPTQ Q4_A64 (blocks 0..4, 26) + Q2_K16 (blocks 5..25 + merger) mmproj weights (~180.6 MiB).
+VISION_TOWER_BYTES = 190_000_000
+VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False, core_storage=None, ranks=None):
@@ -55,7 +64,7 @@ RECIPE = Recipe(
             revision="main",
             architecture="qwen35",
             stored_bytes=6_233_000_000,
-            device_bytes=6_600_000_000,
+            device_bytes=6_400_000_000,
             draft_bytes=245_000_000,
             expansion_bytes=256_000_000,
         ),
@@ -63,15 +72,36 @@ RECIPE = Recipe(
     context=262144,
     page_tokens=PAGE_TOKENS,
     parameters=TernaryBonsaiParameters(
-        max_concurrency=2,
+        max_concurrency=1,
         max_concurrency_limit=8,
-        prefill_chunk=64,
-        speculation=SpeculationParameters(draft_tokens=3, max_draft_tokens=7, token_capacity=16),
+        prefill_chunk=256,
+        speculation=SpeculationParameters(draft_tokens=4, max_draft_tokens=7, token_capacity=16, mtp_only=True),
+        vision=VisionParameters(separable_encoder=True, image_concurrency=1),
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),
-    # 48 GDN layers * (3*10240*2 + 48*128*128*2) + partial FP8 KV ~= 79.3 MiB/state row;
-    # 16 GQA (+1 draft) layers * 2 * 128*4*256*1 = 4.25 MiB/page (4.0 MiB plain).
-    ranks=MappingProxyType({1: RankCosts(83_175_680, 4_456_448, 2 << 30)}),
-    plain_ranks=MappingProxyType({1: RankCosts(82_651_392, 4_194_304, 2 << 30)}),
+    max_images=MAX_IMAGES,
+    image_bytes=16 << 20,
+    # 48 GDN layers * (3*10240*2 + 48*128*128*2) + partial K4V8 KV ~= 78.3 MiB/state row;
+    # 16 GQA (+1 draft) layers * 128*4*(128+16+256) = 3.32 MiB/page (3.125 MiB plain).
+    ranks=MappingProxyType({
+        1: RankCosts(
+            82_143_488,
+            3_481_600,
+            2 << 30,
+            vision_bytes=VISION_BYTES,
+            vision_slot_bytes=VISION_SLOT_BYTES,
+            image_state_row_bytes=82_144_000,
+        ),
+    }),
+    plain_ranks=MappingProxyType({
+        1: RankCosts(
+            81_733_888,
+            3_276_800,
+            2 << 30,
+            vision_bytes=VISION_BYTES,
+            vision_slot_bytes=VISION_SLOT_BYTES,
+            image_state_row_bytes=81_734_400,
+        ),
+    }),
 )

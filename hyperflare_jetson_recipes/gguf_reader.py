@@ -247,6 +247,16 @@ class GGUFReader:
             out = torch.from_numpy((quants * scales).reshape(info.shape))
         elif t == GGML_TYPE_Q6_K:
             out = _dequantize_q6_k_cpu(mv, info.shape)
+        elif t == GGML_TYPE_PQ2_0:
+            raw = np.frombuffer(mv, dtype=np.uint8).reshape(-1, 34)
+            scales = raw[:, :2].copy().view(np.float16).astype(np.float32)  # [nblocks, 1]
+            qs = raw[:, 2:]  # [nblocks, 32] -> 4 x 2-bit codes per byte
+            q0 = (qs & 0x03).astype(np.float32) - 1.0
+            q1 = ((qs >> 2) & 0x03).astype(np.float32) - 1.0
+            q2 = ((qs >> 4) & 0x03).astype(np.float32) - 1.0
+            q3 = ((qs >> 6) & 0x03).astype(np.float32) - 1.0
+            vals = np.stack((q0, q1, q2, q3), axis=-1).reshape(-1, 128) * scales
+            out = torch.from_numpy(vals.reshape(info.shape))
         elif t == GGML_TYPE_Q4_0:
             raw = np.frombuffer(mv, dtype=np.uint8).reshape(-1, 18)
             scales = raw[:, :2].copy().view(np.float16).astype(np.float32)
