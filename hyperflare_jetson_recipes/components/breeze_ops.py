@@ -122,6 +122,29 @@ def prepare_nvfp4_linear(
     )
 
 
+def prepare_int4_linear(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    max_rows: int,
+    zeros: torch.Tensor | None = None,
+    in_place: bool = True,
+) -> BreezeLinearWeight:
+    from breeze import linear
+
+    prepared = linear.prepare(
+        linear.Int4(codes=codes, scales=scales, zeros=zeros, in_place=in_place),
+        max_rows=max_rows,
+    )
+    return BreezeLinearWeight(
+        linear=prepared,
+        tensors=_record_breeze_tensors(tuple(prepared.stored.tensors())),
+        out_features=int(codes.shape[0]),
+        in_features=int(codes.shape[1]) * 8,
+        has_bias=False,
+    )
+
+
 class BreezeLinear:
     """Prepared Breeze linear projection with bound or functional forward execution."""
 
@@ -163,6 +186,7 @@ class BreezeLinear:
                 lambda prepared_max: prepare_bf16_linear(weight, max_rows=prepared_max, bias=bias),
                 capacity_of=lambda obj: int(obj.linear.problem.max_rows),
                 keep=(weight,) if bias is None else (weight, bias),
+                exact=max_rows is not None,
             )
             prepared = owner.linear
             session.retain(owner, prepared)
@@ -523,16 +547,38 @@ class BreezeRMSNorm:
             raise ValueError(f"unsupported Breeze norm form: {chosen_form!r}")
         if chosen_form == "plain" and residual is not None:
             raise ValueError("plain Breeze RMSNorm does not accept a residual tensor")
+        source_row_aligned = (
+            source.ndim == 2
+            and source.stride(1) == 1
+            and (source.numel() == 0 or source.data_ptr() % 16 == 0)
+            and (
+                source.shape[0] <= 1
+                or (source.stride(0) >= source.shape[1] and (source.stride(0) * source.element_size()) % 16 == 0)
+            )
+        )
+        output_aligned = output.is_contiguous() and (output.numel() == 0 or output.data_ptr() % 16 == 0)
+        source_contiguous_aligned = source.is_contiguous() and (source.numel() == 0 or source.data_ptr() % 16 == 0)
         if (source.ndim != 2 or output.ndim != 2
                 or source.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
                 or weight.dtype not in (torch.bfloat16, torch.float32)
                 or source.device.type != "cuda" or weight.device != source.device or output.device != source.device
-                or not (source.is_contiguous() and weight.is_contiguous() and output.is_contiguous())):
-            raise ValueError("Breeze RMSNorm requires contiguous CUDA BF16 activations and supported weight dtypes")
+                or not (weight.is_contiguous() and output_aligned)
+                or (chosen_form == "gated" and not source_contiguous_aligned)
+                or (chosen_form == "plain" and not source_row_aligned)):
+            raise ValueError("Breeze RMSNorm requires CUDA BF16 row-aligned activations and supported weight dtypes")
         if eps <= 0 or not float(eps) < float("inf"):
             raise ValueError("RMSNorm requires a finite positive eps")
-        if chosen_form == "plain" and (source.shape != output.shape or weight.shape != source.shape[1:]):
-            raise ValueError("plain RMSNorm requires matching source/output shapes and weight width")
+        if chosen_form == "plain":
+            if source.shape != output.shape:
+                raise ValueError("plain RMSNorm requires matching source/output shapes")
+            shared_group = (
+                group is not None
+                and group > 0
+                and source.shape[1] % group == 0
+                and weight.shape == (group,)
+            )
+            if weight.shape != source.shape[1:] and not shared_group:
+                raise ValueError("plain RMSNorm requires weight width matching source width or group size")
         if chosen_form == "gated" and weight.shape != output.shape[1:]:
             raise ValueError("gated RMSNorm requires weight width matching output width")
         if residual is not None and (
@@ -587,8 +633,198 @@ class BreezeRMSNorm:
             return residual_out, out
         if residual is not None or scale_logits is not None:
             raise ValueError("plain Breeze RMSNorm does not accept residual or scale_logits")
-        out = torch.empty_like(source) if self.output is None else self.output
+        out = (
+            torch.empty(source.shape, dtype=source.dtype, device=source.device)
+            if self.output is None
+            else self.output
+        )
         torch.ops.breeze.norm(source, self._key, out)
+        return out
+
+
+class BreezePagedKVWriter:
+    """Paged KV cache writer backed by ``breeze.kv_cache`` (SM87 & SM110)."""
+
+    def __init__(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        *,
+        session: BreezeSession,
+        input_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        from breeze import kv_cache
+
+        if k_cache.ndim != 4 or v_cache.ndim != 4 or k_cache.shape != v_cache.shape:
+            raise ValueError("BreezePagedKVWriter requires matching 4D [pages, page, kv_heads, head_dim] caches")
+        if k_cache.dtype != v_cache.dtype or k_cache.device != v_cache.device:
+            raise ValueError("BreezePagedKVWriter requires matching K/V cache dtype and device")
+        self.k_cache = k_cache
+        self.v_cache = v_cache
+        self.cache_page_capacity = int(k_cache.shape[0])
+        self.page_size = int(k_cache.shape[1])
+        self.kv_heads = int(k_cache.shape[2])
+        self.head_dim = int(k_cache.shape[3])
+        self.device = k_cache.device
+        writer = session.get_or_prepare(
+            ("kv_cache", self.kv_heads, self.head_dim, self.page_size, k_cache.dtype, input_dtype, str(self.device)),
+            lambda: kv_cache.prepare(
+                head_dim=self.head_dim,
+                kv_heads=self.kv_heads,
+                page_size=self.page_size,
+                cache_dtype=k_cache.dtype,
+                input_dtype=input_dtype,
+                device=self.device,
+            ),
+        )
+        self._key = breeze_op_key(writer)
+
+    def functional(self, *, session=None) -> BreezePagedKVWriter:
+        del session
+        return self
+
+    def __call__(self, key: torch.Tensor, value: torch.Tensor, slots: torch.Tensor) -> None:
+        torch.ops.breeze.kv_cache(key, self._key, value, self.k_cache, self.v_cache, slots)
+
+
+class BreezePagedAttention:
+    """Standard causal/sliding-window GQA paged attention backed by ``breeze.attention`` (SM87 & SM110)."""
+
+    def __init__(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        *,
+        batch: int,
+        mode: str,
+        session: BreezeSession,
+        window: int = 0,
+        scale: float | None = None,
+        name: str = "",
+        zero_inactive: bool = True,
+    ) -> None:
+        del name
+        from breeze import attention
+
+        if q.ndim != 3:
+            raise ValueError("BreezePagedAttention requires 3D [tokens, q_heads, head_dim] query tensor")
+        if k_cache.ndim != 4 or v_cache.ndim != 4 or k_cache.shape != v_cache.shape:
+            raise ValueError("BreezePagedAttention requires matching 4D [pages, page, kv_heads, head_dim] caches")
+        self.k_cache = k_cache
+        self.v_cache = v_cache
+        self.cache_page_capacity = int(k_cache.shape[0])
+        self.tokens = int(q.shape[0])
+        self.q_heads = int(q.shape[1])
+        self.head_dim = int(q.shape[2])
+        self.page_size = int(k_cache.shape[1])
+        self.kv_heads = int(k_cache.shape[2])
+        self.device = q.device
+        self.window = int(window)
+        self.scale = scale
+        self._zero_inactive = bool(zero_inactive)
+        if int(k_cache.shape[3]) != self.head_dim:
+            raise ValueError("BreezePagedAttention query and cache head_dim mismatch")
+        self._is_request = (
+            mode in ("decode", "verify")
+            and int(batch) == 1
+            and self.tokens <= attention.DECODE_MAX
+        )
+        kind_tag = "attention.request" if self._is_request else "attention.batch"
+        attn_key = (
+            kind_tag, self.q_heads, self.kv_heads, self.head_dim, self.page_size,
+            self.window, True, self.scale, k_cache.dtype, str(self.device),
+        )
+        if self._is_request:
+            req_max = min(max(self.tokens, 8), attention.DECODE_MAX)
+            attn = session.get_or_prepare(
+                (*attn_key, req_max),
+                lambda: attention.prepare_request(
+                    q_heads=self.q_heads,
+                    kv_heads=self.kv_heads,
+                    head_dim=self.head_dim,
+                    page_size=self.page_size,
+                    window=self.window,
+                    causal=True,
+                    scale=self.scale,
+                    cache_dtype=k_cache.dtype,
+                    kv_layout=attention.CacheForm.SEPARATE,
+                    max_rows=req_max,
+                    device=self.device,
+                ),
+            )
+            tune_rows = tuple(range(1, req_max + 1))
+        else:
+            attn = session.get_or_prepare_rows(
+                attn_key,
+                self.tokens,
+                lambda max_rows: attention.prepare_batch(
+                    q_heads=self.q_heads,
+                    kv_heads=self.kv_heads,
+                    head_dim=self.head_dim,
+                    page_size=self.page_size,
+                    window=self.window,
+                    causal=True,
+                    scale=self.scale,
+                    cache_dtype=k_cache.dtype,
+                    kv_layout=attention.CacheForm.SEPARATE,
+                    max_rows=max_rows,
+                    device=self.device,
+                ),
+            )
+            tune_rows = (self.tokens,)
+        self._key = breeze_op_key(attn)
+        session.declare((attention.tune_entry(attn, tune_rows),))
+        self._buffers = session.buffers(
+            lambda a=attn: ((sz := attention.sizes(a)).workspace, sz.state),
+        )
+
+    def functional(self, *, session=None) -> BreezePagedAttention:
+        del session
+        return self
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        page_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+    ) -> torch.Tensor:
+        workspace, state = self._buffers.get()
+        if self._is_request:
+            out = torch.empty_like(q)
+            # Breeze request kernels apply bottom-right causal attention over all `self.tokens` rows
+            # and trap on seq_lens < self.tokens or out-of-range/negative page IDs. For partial verify
+            # (1 <= nq < T), req_len = (seq_len - nq) + T = before + T places live rows 0..nq-1 at exact
+            # positions before..before+nq-1 (attending only to keys <= before+nq-1). Zero every column
+            # at or beyond ceil(seq_len / page_size) so stale positive IDs in unvalidated trailing columns
+            # never reach Breeze, and append ceil((T - 1) / page_size) zero pad columns for page boundaries.
+            nq = cu_seqlens[1:2] - cu_seqlens[:1]
+            active = (nq > 0) & (nq <= self.tokens) & (seq_lens[:1] >= nq)
+            req_len = (seq_lens[:1] - nq) + self.tokens
+            safe_lens = torch.where(active, req_len, self.tokens)
+            valid_pages = (seq_lens[:1] + (self.page_size - 1)) // self.page_size
+            cols = torch.arange(page_table.shape[1], device=page_table.device, dtype=valid_pages.dtype)
+            col_valid = active[:, None] & (cols[None, :] < valid_pages[:, None])
+            safe_table = torch.where(col_valid, page_table[:1], 0).clamp(min=0)
+            pad_cols = (self.tokens - 1 + self.page_size - 1) // self.page_size
+            if pad_cols > 0:
+                pad = torch.zeros((1, pad_cols), dtype=page_table.dtype, device=page_table.device)
+                safe_table = torch.cat((safe_table, pad), dim=1)
+            torch.ops.breeze.attention_request(
+                q, self._key, self.k_cache, self.v_cache, safe_table, safe_lens, out,
+                workspace=workspace, state=state,
+            )
+            if not self._zero_inactive:
+                return out
+            row_active = active & (torch.arange(self.tokens, device=q.device, dtype=nq.dtype) < nq)
+            return torch.where(row_active.view(self.tokens, 1, 1), out, 0)
+        # Zero-initialize batch outputs so inactive/padded trailing rows never carry garbage/NaN.
+        out = torch.zeros_like(q)
+        torch.ops.breeze.attention_batch(
+            q, self._key, self.k_cache, self.v_cache, page_table, seq_lens, out, cu_seqlens,
+            workspace=workspace, state=state,
+        )
         return out
 
 
@@ -827,16 +1063,21 @@ class BreezeVocabularyProjection:
         session: BreezeSession,
         name: str = "",
         row_indices: torch.Tensor | None = None,
+        max_rows: int | None = None,
     ) -> None:
         self.row_indices: torch.Tensor | None = row_indices
         if row_indices is not None:
             local_out = torch.empty(
                 (source.shape[0], output.shape[1]), dtype=output.dtype, device=output.device,
             )
-            self.projection = BreezeLinear(source, weight, local_out, session=session, name=f"{name}.projection")
+            self.projection = BreezeLinear(
+                source, weight, local_out, session=session, name=f"{name}.projection", max_rows=max_rows,
+            )
             self.output: torch.Tensor | None = output
         else:
-            self.projection = BreezeLinear(source, weight, output, session=session, name=f"{name}.projection")
+            self.projection = BreezeLinear(
+                source, weight, output, session=session, name=f"{name}.projection", max_rows=max_rows,
+            )
             self.output = output
 
     def functional(self, *, session=None, dynamic_indices: bool = False) -> BreezeVocabularyProjection:

@@ -207,7 +207,10 @@ class _FunctionalPromptReduction:
 
 
 class PreparedPromptScoring:
-    def __init__(self, source, weight, outputs, frame, *, vocabulary, session, name, logits_dtype=torch.bfloat16):
+    def __init__(
+        self, source, weight, outputs, frame, *, vocabulary, session, name,
+        logits_dtype=torch.bfloat16, max_rows: int | None = None,
+    ):
         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
         self.source = source
         rows = min(BLOCK_ROWS, source.shape[0])
@@ -217,7 +220,9 @@ class PreparedPromptScoring:
         for start in range(0, source.shape[0], rows):
             count = min(rows, source.shape[0] - start)
             view = source[start:start + count]
-            projection = BreezeLinear(view, weight, logits[:count], session=session, name=f"{name}.head{start}")
+            projection = BreezeLinear(
+                view, weight, logits[:count], session=session, name=f"{name}.head{start}", max_rows=max_rows,
+            )
             reduction = PreparedPromptReduction(
                 logits[:count], outputs.targets, outputs.values, frame,
                 start=start, vocabulary=vocabulary, offset=self.offset,
@@ -266,10 +271,10 @@ class PromptScoring:
     def zero_ranges(self):
         return storage_ranges(self.outputs.buffers())
 
-    def prepare(self, source, weight, *, vocabulary, session, name, logits_dtype=torch.bfloat16):
+    def prepare(self, source, weight, *, vocabulary, session, name, logits_dtype=torch.bfloat16, max_rows: int | None = None):
         operation = PreparedPromptScoring(
             source, weight, self.outputs, self.frame,
-            vocabulary=vocabulary, session=session, name=name, logits_dtype=logits_dtype,
+            vocabulary=vocabulary, session=session, name=name, logits_dtype=logits_dtype, max_rows=max_rows,
         )
         return operation.functional(session=session)
 

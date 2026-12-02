@@ -224,8 +224,15 @@ class BreezeSession:
         *,
         capacity_of: Callable[[object], int] | None = None,
         keep: Sequence[object] = (),
+        exact: bool = False,
     ) -> object:
-        """Reuse a prepared operator whose row capacity covers ``min_rows``."""
+        """Reuse a prepared operator whose row capacity covers ``min_rows``.
+
+        When ``exact=True``, prepares for ``min_rows`` instead of clamping up to
+        ``default_max_rows``. Callers sharing a weight across capacities with ``exact=True``
+        should supply the maximum required row count on first preparation to avoid retaining
+        duplicate packed weight copies on architectures that repack weights.
+        """
         if self._capturing or self._frozen or self._closed:
             raise RuntimeError("Breeze operators cannot be prepared during capture or after freeze/close")
         if not isinstance(cache_key, tuple):
@@ -237,7 +244,7 @@ class BreezeSession:
             else self._row_caps.get(cache_key, -1)
         )
         if cached is None or existing_cap < min_rows:
-            target = max(int(min_rows), self.default_max_rows)
+            target = int(min_rows) if exact else max(int(min_rows), self.default_max_rows)
             cached = factory(target)
             self._cache[cache_key] = cached
             self._row_caps[cache_key] = target

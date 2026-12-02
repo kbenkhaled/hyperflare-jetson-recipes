@@ -25,6 +25,7 @@ from .breeze_ops import (
     BreezeLinearWeight,
     prepare_breeze_nvfp4_csf_experts,
     prepare_breeze_nvfp4_experts,
+    prepare_int4_linear,
     prepare_mxfp8_linear,
     prepare_nvfp4_linear,
 )
@@ -380,6 +381,127 @@ class BreezeWeightLoader:
                 in_place=(rows % 128 == 0 and columns % 128 == 0),
             )
         raise ValueError(f"BreezeWeightLoader does not support linear format {fmt!r}")
+
+    def load_compressed_int4_linear_group(
+        self,
+        prefixes: Sequence[str],
+        *,
+        group_size: int = 32,
+        expected_shapes: Sequence[tuple[int, int]] | None = None,
+        temporary: bool = False,
+        max_rows: int | None = None,
+    ) -> BreezeLinearWeight:
+        """Stream and row-concatenate symmetric compressed-tensors ``pack-quantized`` INT4 linears into one Breeze linear."""
+        from ignition.preparation import provenance
+
+        self._require_open()
+        if not prefixes:
+            raise ValueError("load_compressed_int4_linear_group requires at least one prefix")
+        if expected_shapes is not None and len(expected_shapes) != len(prefixes):
+            raise ValueError("expected_shapes must match prefixes length")
+        packed_srcs, scale_srcs, row_counts = [], [], []
+        packed_k = None
+        for idx, prefix in enumerate(prefixes):
+            if f"{prefix}.weight_g_idx" in self._sources:
+                raise ValueError(f"{prefix}: actorder / weight_g_idx is not supported by Breeze INT4")
+            if f"{prefix}.weight_zero_point" in self._sources:
+                zp_src = self._sources[f"{prefix}.weight_zero_point"]
+                zp_buf = torch.empty(zp_src.shape, dtype=zp_src.dtype, device=self.device)
+                self._copy(zp_buf, zp_src)
+                self._session.flush()
+                if bool((zp_buf != 0).any()):
+                    raise ValueError(f"{prefix}: nonzero weight_zero_point is not supported on symmetric INT4")
+            packed_src = self._sources[f"{prefix}.weight_packed"]
+            scale_src = self._sources[f"{prefix}.weight_scale"]
+            if packed_src.ndim != 2 or packed_src.dtype != torch.int32:
+                raise ValueError(
+                    f"{prefix}: compressed-tensors INT4 weight_packed must be 2D int32, "
+                    f"got {packed_src.dtype} {tuple(packed_src.shape)}"
+                )
+            n, pk = int(packed_src.shape[0]), int(packed_src.shape[1])
+            if packed_k is None:
+                packed_k = pk
+            elif pk != packed_k:
+                raise ValueError(f"{prefix}: packed INT4 group must share input width ({pk} != {packed_k})")
+            k = pk * 8
+            if expected_shapes is not None and (n, k) != expected_shapes[idx]:
+                raise ValueError(f"{prefix}: expected INT4 shape {expected_shapes[idx]}, got {(n, k)}")
+            if k % group_size != 0:
+                raise ValueError(f"{prefix}: K={k} is not divisible by group_size={group_size}")
+            if (
+                scale_src.ndim != 2
+                or tuple(scale_src.shape) != (n, k // group_size)
+                or scale_src.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    f"{prefix}: compressed-tensors INT4 weight_scale must be BF16 "
+                    f"({n}, {k // group_size}), got {scale_src.dtype} {tuple(scale_src.shape)}"
+                )
+            if f"{prefix}.weight_shape" in self._sources:
+                shape_src = self._sources[f"{prefix}.weight_shape"]
+                shape_buf = torch.empty(shape_src.shape, dtype=shape_src.dtype, device=self.device)
+                self._copy(shape_buf, shape_src)
+                self._session.flush()
+                if tuple(int(v) for v in shape_buf.tolist()) != (n, k):
+                    raise ValueError(
+                        f"{prefix}: weight_shape {shape_buf.tolist()} disagrees with packed ({n}, {k})"
+                    )
+            packed_srcs.append(packed_src)
+            scale_srcs.append(scale_src)
+            row_counts.append(n)
+        assert packed_k is not None
+        total_n = sum(row_counts)
+        k = packed_k * 8
+        empty = torch.empty if temporary else persistent_empty
+        codes = empty((total_n, packed_k), dtype=torch.int32, device=self.device)
+        scales = empty((total_n, k // group_size), dtype=torch.bfloat16, device=self.device)
+        offset = 0
+        sources = []
+        scale_sources = []
+        for prefix, packed_src, scale_src, n in zip(prefixes, packed_srcs, scale_srcs, row_counts, strict=True):
+            end = offset + n
+            self._copy(codes[offset:end], packed_src)
+            self._copy(scales[offset:end], scale_src)
+            sources.append(dict(tensor=f"{prefix}.weight_packed", ranges=((0, n), (0, packed_k))))
+            scale_sources.append(dict(tensor=f"{prefix}.weight_scale", ranges=((0, n), (0, k // group_size))))
+            offset = end
+        self._session.flush()
+        provenance.record_sources(
+            codes,
+            sources,
+            packing="int4",
+            concatenation_axis=0 if len(sources) > 1 else None,
+            statistics_domain="tensor",
+            packing_parameters=dict(format="int4", group_size=group_size),
+        )
+        provenance.record_sources(
+            scales,
+            scale_sources,
+            packing="bfloat16",
+            concatenation_axis=0 if len(scale_sources) > 1 else None,
+        )
+        return prepare_int4_linear(
+            codes,
+            scales,
+            max_rows=self.max_rows if max_rows is None else max_rows,
+            in_place=True,
+        )
+
+    def load_compressed_int4_linear(
+        self,
+        prefix: str,
+        *,
+        group_size: int = 32,
+        temporary: bool = False,
+        max_rows: int | None = None,
+    ) -> BreezeLinearWeight:
+        """Stream one symmetric compressed-tensors ``pack-quantized`` INT4 linear into Breeze."""
+        return self.load_compressed_int4_linear_group(
+            (prefix,),
+            group_size=group_size,
+            temporary=temporary,
+            max_rows=max_rows,
+        )
 
     def load_breeze_nvfp4_experts(
         self,

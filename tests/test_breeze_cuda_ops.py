@@ -608,3 +608,309 @@ def test_breeze_state_transfers_raw_ring_snapshot_restore_and_reset():
     assert torch.all(qsa_states[0].raw_k_ring[1, 2:] == 0)
     assert torch.all(qsa_states[0].raw_rope_positions[1, :2] == 7)
     assert torch.all(qsa_states[0].raw_rope_positions[1, 2:] == 0)
+
+
+def _pack_int4_g32(n: int, k: int, group: int, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    q = torch.randint(-8, 8, (n, k), dtype=torch.int32, device=device)
+    u = (q + 8).view(n, k // 8, 8)
+    packed = torch.zeros((n, k // 8), dtype=torch.int32, device=device)
+    for bit in range(8):
+        packed |= u[:, :, bit] << (4 * bit)
+    scales = (torch.rand((n, k // group), dtype=torch.float32, device=device) * 0.02 + 0.001).to(torch.bfloat16)
+    w_ref = (q.view(n, k // group, group).to(torch.bfloat16) * scales.unsqueeze(-1)).reshape(n, k)
+    return packed, scales, w_ref
+
+
+def test_breeze_int4_g32_matches_dequant_reference():
+    import pickle
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezeLinear, prepare_int4_linear
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(0)
+    n, k, group = 256, 512, 32
+    packed, scales, w_ref = _pack_int4_g32(n, k, group, device)
+
+    weight = prepare_int4_linear(packed.clone(), scales.clone(), max_rows=64, in_place=True)
+    with BreezeSession(device, checkpoint="test-int4", workload_schema="test", autotune_effort="off") as session:
+        x_ex = torch.empty((16, k), dtype=torch.bfloat16, device=device)
+        out_ex = torch.empty((16, n), dtype=torch.bfloat16, device=device)
+        op = BreezeLinear(x_ex, weight, out_ex, session=session).functional(session=session)
+        session.tune()
+        pickle.loads(pickle.dumps(op))
+        x = torch.randn((16, k), dtype=torch.bfloat16, device=device)
+        actual = op(x)
+        expected = x @ w_ref.T
+        max_diff = (actual.float() - expected.float()).abs().max().item()
+        assert max_diff < 5e-2, f"INT4 g=32 mismatch: max_diff={max_diff}"
+
+
+def test_breeze_int4_g32_fused_gate_up_matches_separate(tmp_path):
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezeLinear
+    from hyperflare_jetson_recipes.components.breeze_weights import BreezeWeightLoader
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(7)
+    n, k, group = 256, 512, 32
+    g_pack, g_scale, _ = _pack_int4_g32(n, k, group, "cpu")
+    u_pack, u_scale, _ = _pack_int4_g32(n, k, group, "cpu")
+    save_file(
+        {
+            "gate.weight_packed": g_pack,
+            "gate.weight_scale": g_scale,
+            "up.weight_packed": u_pack,
+            "up.weight_scale": u_scale,
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    with BreezeWeightLoader(manifest, device) as loader:
+        w_gate = loader.load_compressed_int4_linear("gate", group_size=group, max_rows=32)
+        w_up = loader.load_compressed_int4_linear("up", group_size=group, max_rows=32)
+        w_fused = loader.load_compressed_int4_linear_group(
+            ("gate", "up"), group_size=group, expected_shapes=((n, k), (n, k)), max_rows=32
+        )
+        with pytest.raises(ValueError, match="expected INT4 shape"):
+            loader.load_compressed_int4_linear_group(
+                ("gate", "up"), group_size=group, expected_shapes=((n - 1, k), (n + 1, k)), max_rows=32
+            )
+    assert (w_fused.out_features, w_fused.in_features) == (2 * n, k)
+    with BreezeSession(device, checkpoint="test-fused-int4", workload_schema="test", autotune_effort="off") as session:
+        x_ex = torch.empty((16, k), dtype=torch.bfloat16, device=device)
+        op_gate = BreezeLinear(x_ex, w_gate, torch.empty((16, n), dtype=torch.bfloat16, device=device), session=session).functional(session=session)
+        op_up = BreezeLinear(x_ex, w_up, torch.empty((16, n), dtype=torch.bfloat16, device=device), session=session).functional(session=session)
+        op_fused = BreezeLinear(x_ex, w_fused, torch.empty((16, 2 * n), dtype=torch.bfloat16, device=device), session=session).functional(session=session)
+        session.tune()
+        x = torch.randn((16, k), dtype=torch.bfloat16, device=device)
+        fused_gate, fused_up = op_fused(x).chunk(2, dim=-1)
+        assert (fused_gate.float() - op_gate(x).float()).abs().max().item() < 1e-2
+        assert (fused_up.float() - op_up(x).float()).abs().max().item() < 1e-2
+
+
+@pytest.mark.parametrize("head_dim,window", [(256, 512), (512, 0)])
+def test_breeze_paged_attention_hd256_sliding_and_hd512_global(head_dim: int, window: int):
+    import pickle
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezePagedAttention, BreezePagedKVWriter
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(42)
+    q_heads, kv_heads, page_size = 8, 2, 128
+    # Prompt > 512 tokens so sliding window=512 is genuinely exercised.
+    seq_len = 640
+    pages = (seq_len + page_size - 1) // page_size + 1
+    k_cache = torch.zeros((pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros((pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+    with BreezeSession(device, checkpoint=f"test-attn-{head_dim}", workload_schema="test", autotune_effort="off") as session:
+        writer = BreezePagedKVWriter(k_cache, v_cache, session=session).functional(session=session)
+        q_prefill_ex = torch.empty((seq_len, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        q_dec_ex = torch.empty((1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        attn_prefill = BreezePagedAttention(
+            q_prefill_ex, k_cache, v_cache, batch=1, mode="prefill", session=session, window=window, scale=1.0,
+        ).functional(session=session)
+        attn_dec = BreezePagedAttention(
+            q_dec_ex, k_cache, v_cache, batch=1, mode="decode", session=session, window=window, scale=1.0,
+        ).functional(session=session)
+        session.tune()
+        pickle.loads(pickle.dumps(attn_prefill))
+        pickle.loads(pickle.dumps(attn_dec))
+
+        def rms(t):
+            return (t.float() * torch.rsqrt(t.float().pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+
+        q_all = rms(torch.randn((seq_len + 1, q_heads, head_dim), dtype=torch.bfloat16, device=device)) * 0.25
+        k_all = rms(torch.randn((seq_len + 1, kv_heads, head_dim), dtype=torch.bfloat16, device=device)) * 0.25
+        v_all = rms(torch.randn((seq_len + 1, kv_heads, head_dim), dtype=torch.bfloat16, device=device))
+
+        writer(k_all[:seq_len], v_all[:seq_len], torch.arange(seq_len, dtype=torch.int64, device=device))
+        page_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+        out_prefill = attn_prefill(
+            q_all[:seq_len], page_table,
+            torch.tensor([seq_len], dtype=torch.int32, device=device),
+            torch.tensor([0, seq_len], dtype=torch.int32, device=device),
+        )
+
+        writer(k_all[seq_len:], v_all[seq_len:], torch.tensor([seq_len], dtype=torch.int64, device=device))
+        out_dec = attn_dec(
+            q_all[seq_len:], page_table,
+            torch.tensor([seq_len + 1], dtype=torch.int32, device=device),
+            torch.tensor([0, 1], dtype=torch.int32, device=device),
+        )
+
+        # Inactive decode row (seq_len=0, page_table=-1) must not trap and must return zeros.
+        bad_table = torch.full((1, pages), -1, dtype=torch.int32, device=device)
+        out_inactive = attn_dec(
+            q_all[seq_len:], bad_table,
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((2,), dtype=torch.int32, device=device),
+        )
+        assert torch.all(out_inactive == 0)
+
+        lo = max(0, seq_len - window + 1) if window > 0 else 0
+        k_ref = k_all[lo : seq_len + 1].float().repeat_interleave(q_heads // kv_heads, dim=1)
+        v_ref = v_all[lo : seq_len + 1].float().repeat_interleave(q_heads // kv_heads, dim=1)
+        ref_dec = torch.einsum("hs,shd->hd", torch.softmax(torch.einsum("hd,shd->hs", q_all[seq_len].float(), k_ref), dim=-1), v_ref)
+        assert (out_dec[0].float() - ref_dec).abs().max().item() < 2e-2
+
+        lo_p = max(0, (seq_len - 1) - window + 1) if window > 0 else 0
+        k_ref_p = k_all[lo_p:seq_len].float().repeat_interleave(q_heads // kv_heads, dim=1)
+        v_ref_p = v_all[lo_p:seq_len].float().repeat_interleave(q_heads // kv_heads, dim=1)
+        ref_p = torch.einsum("hs,shd->hd", torch.softmax(torch.einsum("hd,shd->hs", q_all[seq_len - 1].float(), k_ref_p), dim=-1), v_ref_p)
+        assert (out_prefill[-1].float() - ref_p).abs().max().item() < 2e-2
+
+
+def test_breeze_paged_attention_batch_inactive_rows_and_kv_neg_slots():
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezePagedAttention, BreezePagedKVWriter
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(7)
+    q_heads, kv_heads, head_dim, page_size = 8, 2, 256, 128
+    k_cache = torch.zeros((4, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_cache = torch.zeros((4, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+    with BreezeSession(device, checkpoint="test-batch-inactive", workload_schema="test", autotune_effort="off") as session:
+        writer = BreezePagedKVWriter(k_cache, v_cache, session=session).functional(session=session)
+        q_ex = torch.empty((4, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        attn = BreezePagedAttention(
+            q_ex, k_cache, v_cache, batch=4, mode="decode", session=session, window=512, scale=1.0,
+        ).functional(session=session)
+        session.tune()
+
+        k_in = torch.randn((4, kv_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.2
+        v_in = torch.randn((4, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        writer(k_in, v_in, torch.tensor([0, 128, -1, -1], dtype=torch.int64, device=device))
+        assert torch.all(k_cache[2:] == 0)
+
+        q_in = torch.randn((4, q_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.2
+        page_table = torch.tensor([[0, -1], [1, -1], [-1, -1], [-1, -1]], dtype=torch.int32, device=device)
+        seq_lens = torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device)
+        cu = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=device)
+        out = attn(q_in, page_table, seq_lens, cu)
+        assert torch.isfinite(out).all()
+        assert torch.all(out[2:] == 0), "inactive batch rows must be zero"
+        v0_ref = v_in[0].repeat_interleave(q_heads // kv_heads, dim=0)
+        v1_ref = v_in[1].repeat_interleave(q_heads // kv_heads, dim=0)
+        assert (out[0].float() - v0_ref.float()).abs().max().item() < 1e-2
+        assert (out[1].float() - v1_ref.float()).abs().max().item() < 1e-2
+
+
+@pytest.mark.parametrize("hd,win", [(256, 512), (512, 0)])
+def test_breeze_paged_attention_verify_request_bounds(hd: int, win: int):
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezePagedAttention
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(123)
+    pages, page_size = 8, 128
+    k_cache = torch.randn((pages, page_size, 1, hd), dtype=torch.bfloat16, device=device)
+    v_cache = torch.randn((pages, page_size, 1, hd), dtype=torch.bfloat16, device=device)
+    q6 = torch.randn((6, 8, hd), dtype=torch.bfloat16, device=device)
+
+    with BreezeSession(device, checkpoint=f"test-verify-req-{hd}", workload_schema="test", autotune_effort="off") as session:
+        attn_req = BreezePagedAttention(
+            q6, k_cache, v_cache, batch=1, mode="verify", session=session, window=win, scale=1.0, zero_inactive=False
+        )
+        attn_req_z = BreezePagedAttention(
+            q6, k_cache, v_cache, batch=1, mode="verify", session=session, window=win, scale=1.0, zero_inactive=True
+        )
+        attn_bat = BreezePagedAttention(
+            q6, k_cache, v_cache, batch=1, mode="prefill", session=session, window=win, scale=1.0
+        )
+        assert attn_req._is_request and not attn_bat._is_request
+        session.tune()
+        # Stale positive out-of-range page ID 9999 in unvalidated trailing page columns.
+        for before, length in ((125, 3), (126, 2), (256, 6), (256, 1), (0, 0)):
+            raw_pt = torch.full((1, pages), 9999, dtype=torch.int32, device=device)
+            vp = (before + length + page_size - 1) // page_size
+            if vp > 0:
+                raw_pt[0, :vp] = torch.arange(vp, dtype=torch.int32, device=device)
+            sl = torch.tensor([before + length if length > 0 else 0], dtype=torch.int32, device=device)
+            cu = torch.tensor([0, length], dtype=torch.int32, device=device)
+            out_r = attn_req(q6, raw_pt, sl, cu)
+            out_rz = attn_req_z(q6, raw_pt, sl, cu)
+            if length > 0:
+                out_b = attn_bat(q6[:length], raw_pt, sl, cu)
+                assert (out_r[:length].float() - out_b.float()).abs().max().item() < 3e-2
+                assert (out_rz[:length].float() - out_b.float()).abs().max().item() < 3e-2
+                if length < 6:
+                    assert torch.all(out_rz[length:] == 0)
+            else:
+                assert torch.isfinite(out_r).all()
+                assert torch.all(out_rz == 0)
+        # 1-column page table crossing the final page boundary (requires appended zero pad column).
+        pt_1col = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        sl_1 = torch.tensor([128], dtype=torch.int32, device=device)
+        cu_1 = torch.tensor([0, 3], dtype=torch.int32, device=device)
+        assert (attn_req(q6, pt_1col, sl_1, cu_1)[:3].float() - attn_bat(q6[:3], pt_1col, sl_1, cu_1).float()).abs().max().item() < 3e-2
+
+
+@pytest.mark.parametrize("q_heads,kv_heads,hd", [(8, 2, 256), (8, 1, 512)])
+def test_breeze_grouped_strided_rmsnorm_and_exact_linear_max_rows(q_heads: int, kv_heads: int, hd: int):
+    from hyperflare_jetson_recipes.components.breeze_ops import BreezeLinear, BreezeRMSNorm
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(17)
+    q_cols, kv_cols = q_heads * hd, kv_heads * hd
+    qkv = torch.randn((6, q_cols + 2 * kv_cols), dtype=torch.bfloat16, device=device)
+    q_raw, _, v_raw = qkv.split((q_cols, kv_cols, kv_cols), dim=-1)
+    q_w = torch.randn((hd,), dtype=torch.bfloat16, device=device)
+    v_ones = torch.ones((hd,), dtype=torch.bfloat16, device=device)
+    lin_w = torch.randn((256, 256), dtype=torch.bfloat16, device=device)
+    lin_in = torch.randn((6, 256), dtype=torch.bfloat16, device=device)
+
+    with BreezeSession(device, checkpoint=f"test-grouped-norm-{hd}", autotune_effort="off", default_max_rows=4096) as session:
+        q_norm = BreezeRMSNorm(
+            q_raw, q_w, torch.empty((6, q_cols), dtype=torch.bfloat16, device=device),
+            eps=1e-6, session=session, group=hd,
+        ).functional(session=session)
+        v_norm = BreezeRMSNorm(
+            v_raw, v_ones, torch.empty((6, kv_cols), dtype=torch.bfloat16, device=device),
+            eps=1e-6, session=session, group=hd,
+        ).functional(session=session)
+        # Single-row view with non-16B-aligned outer stride is allowed by Breeze.
+        single_src = torch.empty_strided((1, hd), (hd + 3, 1), dtype=torch.bfloat16, device=device)
+        single_norm = BreezeRMSNorm(
+            single_src, q_w, torch.empty((1, hd), dtype=torch.bfloat16, device=device),
+            eps=1e-6, session=session, group=hd,
+        ).functional(session=session)
+        # Negative validation: misaligned data_ptr, overlapping rows, misaligned outer stride, bad weight width.
+        misaligned_ptr = torch.empty((4, hd + 16), dtype=torch.bfloat16, device=device)[:, 1 : 1 + hd]
+        with pytest.raises(ValueError, match="row-aligned"):
+            BreezeRMSNorm(misaligned_ptr, q_w, torch.empty((4, hd), dtype=torch.bfloat16, device=device), eps=1e-6, session=session, group=hd)
+        overlapping = torch.as_strided(torch.empty((4 * hd,), dtype=torch.bfloat16, device=device), (4, hd), (16, 1))
+        with pytest.raises(ValueError, match="row-aligned"):
+            BreezeRMSNorm(overlapping, q_w, torch.empty((4, hd), dtype=torch.bfloat16, device=device), eps=1e-6, session=session, group=hd)
+        misaligned_stride = torch.empty((4, hd + 4), dtype=torch.bfloat16, device=device)[:, :hd]
+        assert misaligned_stride.data_ptr() % 16 == 0 and misaligned_stride.stride(0) >= hd
+        with pytest.raises(ValueError, match="row-aligned"):
+            BreezeRMSNorm(misaligned_stride, q_w, torch.empty((4, hd), dtype=torch.bfloat16, device=device), eps=1e-6, session=session, group=hd)
+        with pytest.raises(ValueError, match="weight width"):
+            BreezeRMSNorm(q_raw, q_w[: hd // 2], torch.empty((6, q_cols), dtype=torch.bfloat16, device=device), eps=1e-6, session=session, group=hd)
+        lin = BreezeLinear(
+            lin_in, lin_w, torch.empty((6, 256), dtype=torch.bfloat16, device=device),
+            session=session, max_rows=6,
+        ).functional(session=session)
+        assert session._row_caps[("linear.bf16", lin_w.data_ptr(), (256, 256), 0)] == 6
+        session.tune()
+
+        q_out, v_out = q_norm(q_raw), v_norm(v_raw)
+        assert q_out.is_contiguous() and v_out.is_contiguous()
+        _ = single_norm(single_src.zero_())
+        q_ref = (q_raw.float().unflatten(-1, (q_heads, hd))
+                 * torch.rsqrt(q_raw.float().unflatten(-1, (q_heads, hd)).pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                 * q_w.float()).to(torch.bfloat16).flatten(-2)
+        v_ref = (v_raw.float().unflatten(-1, (kv_heads, hd))
+                 * torch.rsqrt(v_raw.float().unflatten(-1, (kv_heads, hd)).pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                 ).to(torch.bfloat16).flatten(-2)
+        assert (q_out.float() - q_ref.float()).abs().max().item() < 0.05
+        assert (v_out.float() - v_ref.float()).abs().max().item() < 0.05
+        lin_out = lin(lin_in)
+        lin_ref = (lin_in.float() @ lin_w.float().T).to(torch.bfloat16)
+        assert torch.allclose(lin_out.float(), lin_ref.float(), rtol=1e-2, atol=1e-2)

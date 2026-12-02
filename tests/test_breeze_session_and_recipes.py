@@ -27,7 +27,7 @@ def _has_breeze_cuda() -> bool:
 
 def test_recipe_capabilities_and_isolation():
     by_name = {r.name: r for r in recipes()}
-    assert set(by_name) == {"ternary_bonsai", "ternary_bonsai_9b", "qwen38"}
+    assert set(by_name) == {"ternary_bonsai", "ternary_bonsai_9b", "qwen38", "gemma4"}
     assert by_name["qwen38"].parameters.speculation.supported_methods == ("mtp",)
     assert not hasattr(by_name["qwen38"].parameters, "force_moe_decode_a16")
     assert not hasattr(by_name["qwen38"].parameters, "shard_hyperconnections")
@@ -299,3 +299,25 @@ def test_speculative_owner_release_examples_pickle_purity():
         if isinstance(arg, str) and (arg == "breeze" or arg.startswith("breeze."))
     ]
     assert breeze_globals == [], f"SpeculativePreparation leaked Breeze objects into pickle: {breeze_globals}"
+
+
+@pytest.mark.skipif(not _has_breeze_cuda(), reason="requires FLARE_RUN_CUDA_TESTS=1, CUDA, and Breeze")
+def test_breeze_session_exact_max_rows():
+    from hyperflare_jetson_recipes.preparation.breeze import BreezeSession
+
+    device = torch.device("cuda", 0)
+    with BreezeSession(device, checkpoint="test-exact-rows", autotune_effort="off", default_max_rows=4096) as session:
+        seen = []
+        make = lambda cap: (seen.append(cap), {"cap": cap})[1]
+        cap_of = lambda obj: obj["cap"]
+        obj_default = session.get_or_prepare_rows(("k_default",), 6, make, capacity_of=cap_of)
+        obj_exact = session.get_or_prepare_rows(("k_exact",), 6, make, capacity_of=cap_of, exact=True)
+        obj_exact_reuse = session.get_or_prepare_rows(("k_exact",), 4, make, capacity_of=cap_of, exact=True)
+        obj_exact_grow = session.get_or_prepare_rows(("k_exact",), 12, make, capacity_of=cap_of, exact=True)
+        # exact=False after exact=True reuses cached owner when existing capacity already covers min_rows.
+        obj_mixed_reuse = session.get_or_prepare_rows(("k_exact",), 10, make, capacity_of=cap_of, exact=False)
+        obj_mixed_grow = session.get_or_prepare_rows(("k_exact",), 16, make, capacity_of=cap_of, exact=False)
+        assert [o["cap"] for o in (obj_default, obj_exact, obj_exact_reuse, obj_exact_grow, obj_mixed_reuse, obj_mixed_grow)] == [
+            4096, 6, 6, 12, 12, 4096,
+        ]
+        assert seen == [4096, 6, 12, 4096]
